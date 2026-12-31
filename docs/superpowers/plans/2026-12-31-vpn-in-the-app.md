@@ -53,16 +53,16 @@ impl Router { pub fn bind_udp(&self, dest: SocketAddr, sticky_key: Option<&str>)
 ```
 `set_egress_policy` replaces `set_default_egress`, is atomic with `refresh()`, applies to all links present and future, and clears every `vpn_error`. Names match ASCII case-insensitively. `EgressPolicy::default()` means everything Direct.
 
-- [ ] **Step 1: Failing tests**
+- [x] **Step 1: Failing tests**
   - `links.rs` `a_tunnelled_network_added_later_is_blocked`: policy `{default: Direct, tunnelled: ["wi-fi"], ..}`; adding "Wi-Fi" gives `Blocked`, adding "Ethernet" gives `Direct`.
   - `links.rs` `a_new_policy_clears_vpn_errors`.
   - `router.rs` `dns_only_uses_tunnels`: links a (Direct) and b (Tunnel), `dns_needs_tunnel` true. The choice for port 53 is always `b`, even with several leases on `b`; for port 443 `a` is chosen when `b` is busier.
   - `router.rs` `dns_fails_without_a_tunnel`: only a Direct link, port 53 gives no link; with `dns_needs_tunnel` false it gives the link.
   - `router.rs` `a_sticky_key_never_moves_dns_to_a_direct_link`.
-- [ ] **Step 2:** `cargo test net::` fails on the new tests.
-- [ ] **Step 3:** Implement. The port-53 rule covers TCP and UDP and lives in `Router`, in one place, shared by `connect_tcp` and `bind_udp`. `choose(v6, key, exclude)` keeps its signature for its other callers.
-- [ ] **Step 4:** fmt, clippy `-D warnings`, full tests pass.
-- [ ] **Step 5:** Commit `Let some networks need a tunnel while others send directly`.
+- [x] **Step 2:** `cargo test net::` fails on the new tests.
+- [x] **Step 3:** Implement. The port-53 rule covers TCP and UDP and lives in `Router`, in one place, shared by `connect_tcp` and `bind_udp`. `choose(v6, key, exclude)` keeps its signature for its other callers.
+- [x] **Step 4:** fmt, clippy `-D warnings`, full tests pass.
+- [x] **Step 5:** Commit `Let some networks need a tunnel while others send directly`.
 
 ### Task 2: Lockdown and Relaxed in the engine
 
@@ -80,14 +80,14 @@ pub struct VpnConfig { pub dir: PathBuf, pub relaxed: bool }
 // EngineConfig gains: #[cfg(windows)] pub vpn: Option<VpnConfig>
 ```
 
-- [ ] **Step 1: Failing tests**
+- [x] **Step 1: Failing tests**
   - `vpn.rs` `relaxed_leaves_networks_without_a_config_direct`: a broken `Wi-Fi.conf`, links Wi-Fi and Ethernet, relaxed: Wi-Fi `Blocked`, Ethernet `Direct`. Not relaxed: both `Blocked`.
   - `vpn.rs` `a_failed_config_says_why`: Wi-Fi's `vpn_error()` is `Some` and doesn't contain the file's text; after `stop` it is `None`.
   - `settings.rs` `lockdown_unless_chosen`: `{"on":false}` gives `Lockdown`; `{"vpnMode":"relaxed"}` gives `Relaxed`.
-- [ ] **Step 2:** They fail.
-- [ ] **Step 3:** Implement. Every reason that is logged for a present network is also its `vpn_error`. `tunnelled` holds all config names, present or not. `dns_needs_tunnel` is true in both modes.
-- [ ] **Step 4:** fmt, clippy, full tests pass.
-- [ ] **Step 5:** Commit `Add Lockdown and Relaxed VPN modes`.
+- [x] **Step 2:** They fail.
+- [x] **Step 3:** Implement. Every reason that is logged for a present network is also its `vpn_error`. `tunnelled` holds all config names, present or not. `dns_needs_tunnel` is true in both modes.
+- [x] **Step 4:** fmt, clippy, full tests pass.
+- [x] **Step 5:** Commit `Add Lockdown and Relaxed VPN modes`.
 
 ### Task 3: Store configs, commands and status
 
@@ -108,13 +108,13 @@ pub struct VpnStatus { pub state: &'static str, pub file: Option<String>, pub re
 ```
 JSON is camelCase. `state` is one of `none ready connecting connected failed blocked direct`.
 
-- [ ] **Step 1: Failing tests**
+- [x] **Step 1: Failing tests**
   - `app/vpn.rs`: `attach_copies_a_valid_config`; `attach_refuses_a_broken_file_and_keeps_the_old_one`; `attach_refuses_a_key_used_by_another_network` (the error names the network and not the key); `attaching_the_same_file_again_to_the_same_network_is_fine`; `attach_refuses_files_over_64_kib`; `detach_removes_only_that_config` (and a missing file is Ok).
   - `status.rs`: a pure `vpn_status(on, vpn_mode_on, egress, health, file, error) -> VpnStatus`, one assertion per state. A Tunnel whose health is Down is `failed` with reason `The VPN server isn't answering`.
-- [ ] **Step 2:** They fail.
-- [ ] **Step 3:** Implement. `attach` checks with `net::wg::config::parse`, writes a temporary file in `dir` and renames it over `<adapter>.conf`. The adapter name is `link.info().name`, never the label; refuse names holding path separators. `attach_vpn` opens the picker with `tauri-plugin-dialog` from Rust, off the async threads, with the popup as parent and a `.conf` filter. Cancelling returns the current status. After a change, `state.restart()` if on. `file` falls back to `<adapter>.conf` when `vpn_file` is unknown.
-- [ ] **Step 4:** fmt, clippy, full tests pass.
-- [ ] **Step 5:** Commit `Attach VPN configs to networks from the app`.
+- [x] **Step 2:** They fail.
+- [x] **Step 3:** Implement. `attach` checks with `net::wg::config::parse`, writes a temporary file in `dir` and renames it over `<adapter>.conf`. The adapter name is `link.info().name`, never the label; refuse names holding path separators. `attach_vpn` opens the picker with `tauri-plugin-dialog` from Rust, off the async threads, with the popup as parent and a `.conf` filter. Cancelling returns the current status. After a change, `state.restart()` if on. `file` falls back to `<adapter>.conf` when `vpn_file` is unknown.
+- [x] **Step 4:** fmt, clippy, full tests pass.
+- [x] **Step 5:** Commit `Attach VPN configs to networks from the app`.
 
 ### Task 4: The popup
 
@@ -131,18 +131,18 @@ export const detachVpn = (id: string) => invoke<Status>("detach_vpn", { id });
 ```
 **Produces** in `lib/vpn.ts`: `vpnLinks(links)` (present or with a file), `vpnLabel(vpn)`, `vpnActive(status)` (on, and any link has a file), `vpnNotice(status): string | null`.
 
-- [ ] **Step 1: Failing tests** in `vpn.test.ts` and `summary.test.ts`:
+- [x] **Step 1: Failing tests** in `vpn.test.ts` and `summary.test.ts`:
   - Labels: ready `Ready`, connecting `Connecting…`, connected `Connected`, failed `Not working`, blocked `Blocked`, direct `Not protected`, none `No config`.
   - `vpnNotice`: on, a file attached, no link connecting or connected gives `No VPN is working, so nothing can connect.` in Lockdown and `No VPN is working, so sites can't be looked up.` in Relaxed; otherwise `null`.
   - `inUse` leaves out `blocked` and `failed` links.
-- [ ] **Step 2:** `npm test` fails on them.
-- [ ] **Step 3:** Implement. The section sits between "Share of new connections" and "App", on Windows only:
+- [x] **Step 2:** `npm test` fails on them.
+- [x] **Step 3:** Implement. The section sits between "Share of new connections" and "App", on Windows only:
   - Title `VPN`. Mode: two-option segmented control (`role="radiogroup"`, arrow keys work), `Lockdown` and `Relaxed`. Below it `Networks without a working VPN are blocked.` or `Networks without a config connect normally and show your real address.`
   - A row per `vpnLinks`: name with its colour dot; below it the file name and label, or the reason when failed (yellow). Right side: `Add…` or a remove icon button. Remove swaps the row's right side for `Remove` and `Keep`.
   - While a command runs, that section's buttons are disabled. Errors use the page's existing notice.
   - Main: `VpnShield` after the network name while `vpnActive`: green `ShieldCheck` when connected, yellow `ShieldAlert` when failed or blocked, nothing otherwise, each with a text label for screen readers. `vpnNotice` shows in the existing notice when there's no other error.
-- [ ] **Step 4:** `npm run lint`, `npm test`, `npm run build` pass.
-- [ ] **Step 5:** Commit `Manage VPN configs in the popup`.
+- [x] **Step 4:** `npm run lint`, `npm test`, `npm run build` pass.
+- [x] **Step 5:** Commit `Manage VPN configs in the popup`.
 
 ### Task 5: Live test (needs the user)
 
