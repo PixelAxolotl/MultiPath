@@ -15,8 +15,9 @@ interface Props {
 }
 
 export function NetworkRow({ link, color, live, shield, onEnabled }: Props) {
-  const blocked = live && link.present && (link.vpn.state === "blocked" || link.vpn.state === "failed");
-  const showTraffic = live && link.present && link.enabled && !blocked;
+  const active = live && link.present && link.enabled;
+  const blocked = active && (link.vpn.state === "blocked" || link.vpn.state === "failed");
+  const showTraffic = active && !blocked;
   let value: string;
   let detail: string;
   if (!link.present) {

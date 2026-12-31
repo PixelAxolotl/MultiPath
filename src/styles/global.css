@@ -813,7 +813,7 @@ button.setting-row:hover {
   font-weight: 600;
 }
 
-.vpn-segmented button:hover:not(:disabled) {
+.vpn-segmented button:hover:not([aria-disabled="true"]) {
   background: var(--surface-hover);
 }
 
@@ -822,7 +822,7 @@ button.setting-row:hover {
   color: var(--text);
 }
 
-.vpn-segmented button:disabled {
+.vpn-segmented button[aria-disabled="true"] {
   opacity: 0.5;
 }
 

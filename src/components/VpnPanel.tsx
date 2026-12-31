@@ -34,8 +34,10 @@ export function VpnPanel({ links, colors, mode, onModeChange, onAttach, onDetach
   };
 
   const choose = (index: number) => {
-    const next = MODES[(index + MODES.length) % MODES.length];
-    radios.current[index]?.focus();
+    if (busy) return;
+    const wrapped = (index + MODES.length) % MODES.length;
+    const next = MODES[wrapped];
+    radios.current[wrapped]?.focus();
     if (next.value !== mode) void run(() => onModeChange(next.value));
   };
 
@@ -61,7 +63,8 @@ export function VpnPanel({ links, colors, mode, onModeChange, onAttach, onDetach
               role="radio"
               aria-checked={mode === m.value}
               tabIndex={mode === m.value ? 0 : -1}
-              disabled={busy}
+              // Not `disabled`, which would drop keyboard focus while the mode changes.
+              aria-disabled={busy}
               ref={(el) => {
                 radios.current[i] = el;
               }}
