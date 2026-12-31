@@ -29,7 +29,7 @@ pub async fn handle(mut inbound: IpStackTcpStream, router: Arc<Router>, flow: Ar
     let dst = flow.dst;
     // No network can carry it (IPv6 switched off, or on no network): close it
     // at once instead of first waiting for the site name.
-    if router.choose(dst.is_ipv6(), None, &[]).is_none() {
+    if router.choose_dest(dst, None, &[]).is_none() {
         return;
     }
     let first = if SNIFF_PORTS.contains(&dst.port()) {

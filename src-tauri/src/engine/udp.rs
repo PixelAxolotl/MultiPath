@@ -22,7 +22,7 @@ pub async fn handle(inbound: IpStackUdpStream, router: Arc<Router>, flow: Arc<Fl
     let dst = flow.dst;
     // QUIC hides the site name, so flows stick by destination address.
     let key = dst.ip().to_string();
-    let (lease, socket) = match router.bind_udp(dst.is_ipv6(), Some(&key)) {
+    let (lease, socket) = match router.bind_udp(dst, Some(&key)) {
         Ok(bound) => bound,
         Err(err) => {
             log::debug!("udp {dst}: {err}");

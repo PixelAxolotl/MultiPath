@@ -16,7 +16,7 @@ use tun::AbstractDevice;
 
 use super::{wintun_path, VPN_TUN_PREFIX};
 use crate::net::dial;
-use crate::net::links::{Egress, Link, Links};
+use crate::net::links::{Egress, EgressPolicy, Link, Links};
 use crate::net::wg::config::{parse, WgConfig};
 use crate::net::wg::pump;
 use crate::sys::{DnsGuard, Route};
@@ -117,7 +117,7 @@ impl Vpn {
     fn restore(&mut self) {
         self.routes.clear();
         if let Some(links) = self.links.take() {
-            links.set_default_egress(Egress::Direct);
+            links.set_egress_policy(EgressPolicy::default());
         }
         drop(self.dns.take());
     }
@@ -145,7 +145,11 @@ async fn start_with(
     links: &Arc<Links>,
     block_dns: impl FnOnce() -> io::Result<Option<DnsGuard>>,
 ) -> io::Result<Vpn> {
-    links.set_default_egress(Egress::Blocked);
+    links.set_egress_policy(EgressPolicy {
+        default: Egress::Blocked,
+        tunnelled: Vec::new(),
+        dns_needs_tunnel: true,
+    });
     let mut vpn = Vpn::new(links);
     vpn.dns = block_dns()
         .map_err(|err| io::Error::new(err.kind(), format!("blocking DNS for VPN mode: {err}")))?;

@@ -11,13 +11,14 @@ use tokio::net::{TcpStream, UdpSocket};
 
 use super::balancer::{self, Candidate, Policy, Sticky};
 use super::dial;
-use super::links::{Link, Links, Meter};
+use super::links::{Egress, Link, Links, Meter};
 
 /// Long enough for a slow mobile handshake, short enough that the app is
 /// still waiting when the retry on another network answers.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The first try plus one failover.
 const ATTEMPTS: usize = 2;
+const DNS_PORT: u16 = 53;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Proto {
@@ -86,6 +87,18 @@ impl Router {
         *self.policy.write().unwrap() = policy;
     }
 
+    /// The best link for a flow to `dest`, skipping `exclude`. DNS may only
+    /// leave through a tunnel when the policy says so.
+    pub fn choose_dest(
+        &self,
+        dest: SocketAddr,
+        sticky_key: Option<&str>,
+        exclude: &[&str],
+    ) -> Option<Arc<Link>> {
+        let tunnel_only = dest.port() == DNS_PORT && self.links.dns_needs_tunnel();
+        self.choose_from(dest.is_ipv6(), sticky_key, exclude, tunnel_only)
+    }
+
     /// The best link for a new flow, skipping `exclude`. Sticky keys pin a
     /// site to the link it used before, while that link is still eligible.
     pub fn choose(
@@ -93,6 +106,16 @@ impl Router {
         v6: bool,
         sticky_key: Option<&str>,
         exclude: &[&str],
+    ) -> Option<Arc<Link>> {
+        self.choose_from(v6, sticky_key, exclude, false)
+    }
+
+    fn choose_from(
+        &self,
+        v6: bool,
+        sticky_key: Option<&str>,
+        exclude: &[&str],
+        tunnel_only: bool,
     ) -> Option<Arc<Link>> {
         let policy = self.policy.read().unwrap();
         if v6 && policy.block_ipv6 {
@@ -104,6 +127,7 @@ impl Router {
             .into_iter()
             .filter(|l| !exclude.contains(&l.id.as_str()))
             .filter(|l| l.usable())
+            .filter(|l| !tunnel_only || matches!(l.egress(), Egress::Tunnel { .. }))
             .filter(|l| {
                 if v6 {
                     l.carries_ipv6()
@@ -152,7 +176,7 @@ impl Router {
         let mut last_err = no_link();
         for _ in 0..ATTEMPTS {
             let exclude: Vec<&str> = failed.iter().map(String::as_str).collect();
-            let Some(link) = self.choose(dest.is_ipv6(), sticky_key, &exclude) else {
+            let Some(link) = self.choose_dest(dest, sticky_key, &exclude) else {
                 break;
             };
             let lease = Lease::new(link.clone(), Proto::Tcp);
@@ -169,12 +193,17 @@ impl Router {
         Err(last_err)
     }
 
-    pub fn bind_udp(&self, v6: bool, sticky_key: Option<&str>) -> io::Result<(Lease, UdpSocket)> {
+    pub fn bind_udp(
+        &self,
+        dest: SocketAddr,
+        sticky_key: Option<&str>,
+    ) -> io::Result<(Lease, UdpSocket)> {
+        let v6 = dest.is_ipv6();
         let mut failed: Vec<String> = Vec::new();
         let mut last_err = no_link();
         for _ in 0..ATTEMPTS {
             let exclude: Vec<&str> = failed.iter().map(String::as_str).collect();
-            let Some(link) = self.choose(v6, sticky_key, &exclude) else {
+            let Some(link) = self.choose_dest(dest, sticky_key, &exclude) else {
                 break;
             };
             match dial::udp(&link.egress_info(), v6) {
@@ -198,7 +227,7 @@ fn no_link() -> io::Error {
 mod tests {
     use super::*;
     use crate::net::balancer::LinkPolicy;
-    use crate::net::links::{Egress, LinkInfo};
+    use crate::net::links::{Egress, EgressPolicy, LinkInfo};
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     fn link(id: &str, v4: bool, v6: bool) -> Arc<Link> {
@@ -411,5 +440,70 @@ mod tests {
         });
         let r = router(vec![only6], Policy::default());
         assert_eq!(r.choose(false, None, &[]).unwrap().id, "only6");
+    }
+
+    fn tunnel_egress() -> Egress {
+        Egress::Tunnel {
+            if_index: 42,
+            ipv4: Ipv4Addr::new(10, 9, 0, 2),
+        }
+    }
+
+    fn dns_policy(dns_needs_tunnel: bool) -> EgressPolicy {
+        EgressPolicy {
+            default: Egress::Direct,
+            tunnelled: Vec::new(),
+            dns_needs_tunnel,
+        }
+    }
+
+    #[test]
+    fn dns_only_uses_tunnels() {
+        let r = router(
+            vec![link("a", true, false), link("b", true, false)],
+            Policy::default(),
+        );
+        r.links.set_egress_policy(dns_policy(true));
+        let b = r.links.get("b").unwrap();
+        b.set_egress(tunnel_egress());
+        let leases: Vec<Lease> = (0..10).map(|_| Lease::new(b.clone(), Proto::Udp)).collect();
+        let dns: SocketAddr = "8.8.8.8:53".parse().unwrap();
+        let https: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        for _ in 0..5 {
+            assert_eq!(r.choose_dest(dns, None, &[]).unwrap().id, "b");
+        }
+        for _ in 0..5 {
+            assert_eq!(r.choose_dest(https, None, &[]).unwrap().id, "a");
+        }
+        drop(leases);
+    }
+
+    #[test]
+    fn dns_fails_without_a_tunnel() {
+        let r = router(vec![link("a", true, false)], Policy::default());
+        let dns: SocketAddr = "8.8.8.8:53".parse().unwrap();
+        r.links.set_egress_policy(dns_policy(true));
+        assert!(r.choose_dest(dns, None, &[]).is_none());
+        r.links.set_egress_policy(dns_policy(false));
+        assert_eq!(r.choose_dest(dns, None, &[]).unwrap().id, "a");
+    }
+
+    #[test]
+    fn a_sticky_key_never_moves_dns_to_a_direct_link() {
+        let policy = Policy {
+            sticky: true,
+            ..Policy::default()
+        };
+        let r = router(vec![link("a", true, false), link("b", true, false)], policy);
+        r.links.set_egress_policy(dns_policy(true));
+        let b = r.links.get("b").unwrap();
+        b.set_egress(tunnel_egress());
+        let _busy = Lease::new(b.clone(), Proto::Udp);
+        let dns: SocketAddr = "8.8.8.8:53".parse().unwrap();
+        let https: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        assert_eq!(r.choose_dest(https, Some("site"), &[]).unwrap().id, "a");
+        for _ in 0..3 {
+            assert_eq!(r.choose_dest(dns, Some("site"), &[]).unwrap().id, "b");
+        }
     }
 }
