@@ -78,13 +78,13 @@ pub struct Vpn {
 }
 
 impl Vpn {
-    fn new(links: &Arc<Links>, dns: Option<DnsGuard>) -> Vpn {
+    fn new(links: &Arc<Links>) -> Vpn {
         Vpn {
             links: Some(links.clone()),
             stop: watch::channel(false).0,
             routes: Vec::new(),
             tasks: Vec::new(),
-            dns,
+            dns: None,
         }
     }
 
@@ -135,12 +135,20 @@ impl Drop for Vpn {
 /// config, unmatched name or failed adapter leaves only that network
 /// blocked and is logged without its contents.
 pub async fn start(configs: Vec<(String, PathBuf)>, links: &Arc<Links>) -> io::Result<Vpn> {
+    start_with(configs, links, || DnsGuard::block().map(Some)).await
+}
+
+/// `block_dns` is a parameter because the real guard needs administrator
+/// rights, which tests don't have.
+async fn start_with(
+    configs: Vec<(String, PathBuf)>,
+    links: &Arc<Links>,
+    block_dns: impl FnOnce() -> io::Result<Option<DnsGuard>>,
+) -> io::Result<Vpn> {
     links.set_default_egress(Egress::Blocked);
-    let mut vpn = Vpn::new(links, None);
-    vpn.dns =
-        Some(DnsGuard::block().map_err(|err| {
-            io::Error::new(err.kind(), format!("blocking DNS for VPN mode: {err}"))
-        })?);
+    let mut vpn = Vpn::new(links);
+    vpn.dns = block_dns()
+        .map_err(|err| io::Error::new(err.kind(), format!("blocking DNS for VPN mode: {err}")))?;
     add_tunnels(configs, links, &mut vpn).await;
     Ok(vpn)
 }
@@ -321,7 +329,7 @@ async fn write_adapter(
 
 #[cfg(test)]
 mod tests {
-    use super::{configs, start};
+    use super::{configs, start_with};
     use crate::net::links::{Egress, Link, LinkInfo, Links};
     use std::fs;
     use std::net::Ipv4Addr;
@@ -333,10 +341,7 @@ mod tests {
     }
 
     async fn start_without_dns(configs: Vec<(String, PathBuf)>, links: &Arc<Links>) -> super::Vpn {
-        links.set_default_egress(Egress::Blocked);
-        let mut vpn = super::Vpn::new(links, None);
-        super::add_tunnels(configs, links, &mut vpn).await;
-        vpn
+        start_with(configs, links, || Ok(None)).await.unwrap()
     }
 
     fn test_links(names: &[&str]) -> Arc<Links> {
@@ -463,7 +468,8 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("Wi-Fi.conf"), "not a wireguard config").unwrap();
         let links = test_links(&["Wi-Fi", "Ethernet"]);
-        let result = start(configs(&dir).unwrap(), &links).await;
+        let denied = || Err(std::io::ErrorKind::PermissionDenied.into());
+        let result = start_with(configs(&dir).unwrap(), &links, denied).await;
         assert!(result.is_err());
         for link in links.all() {
             assert_eq!(link.egress(), Egress::Direct);

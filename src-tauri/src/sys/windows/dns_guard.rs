@@ -14,7 +14,7 @@ use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmSubLayerAdd0, FwpmTransactionAbort0,
     FwpmTransactionBegin0, FwpmTransactionCommit0, FWPM_ACTION0, FWPM_CONDITION_FLAGS,
     FWPM_CONDITION_IP_LOCAL_INTERFACE, FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_PORT,
-    FWPM_FILTER0, FWPM_FILTER_CONDITION0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+    FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER_CONDITION0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
     FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0,
     FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_ACTION_TYPE, FWP_CONDITION_FLAG_IS_LOOPBACK,
     FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0, FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_ALL_SET,
@@ -94,6 +94,7 @@ impl DnsGuard {
         transaction(self.engine, || {
             let sublayer = FWPM_SUBLAYER0 {
                 subLayerKey: SUBLAYER_KEY,
+                displayData: display_data(),
                 weight: SUBLAYER_WEIGHT,
                 ..Default::default()
             };
@@ -136,6 +137,7 @@ impl DnsGuard {
         step: &str,
     ) -> io::Result<()> {
         let filter = FWPM_FILTER0 {
+            displayData: display_data(),
             layerKey: layer,
             subLayerKey: SUBLAYER_KEY,
             weight: FWP_VALUE0 {
@@ -199,6 +201,14 @@ fn check(code: u32, step: &str) -> io::Result<()> {
             "{step} failed: {}",
             io::Error::from_raw_os_error(code as i32)
         )))
+    }
+}
+
+/// WFP refuses sublayers and filters without a name.
+fn display_data() -> FWPM_DISPLAY_DATA0 {
+    FWPM_DISPLAY_DATA0 {
+        name: windows_sys::core::w!("MultiPath DNS guard").cast_mut(),
+        description: ptr::null_mut(),
     }
 }
 
