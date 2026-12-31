@@ -31,6 +31,8 @@ pub struct AppState {
     pub router: Arc<Router>,
     pub settings: Mutex<Settings>,
     settings_path: PathBuf,
+    #[cfg(windows)]
+    vpn_dir: PathBuf,
     pub usage: Mutex<Usage>,
     usage_path: PathBuf,
     engine: tokio::sync::Mutex<Option<Engine>>,
@@ -50,6 +52,8 @@ impl AppState {
     pub fn new(config_dir: PathBuf, start_on_login: bool) -> AppState {
         let settings_path = config_dir.join("settings.json");
         let usage_path = config_dir.join("usage.json");
+        #[cfg(windows)]
+        let vpn_dir = config_dir.join("wireguard");
         let settings = Settings::load(&settings_path);
         let links = Arc::new(Links::default());
         links.refresh();
@@ -59,6 +63,8 @@ impl AppState {
             router,
             settings: Mutex::new(settings),
             settings_path,
+            #[cfg(windows)]
+            vpn_dir,
             usage: Mutex::new(Usage::load(&usage_path)),
             usage_path,
             engine: tokio::sync::Mutex::new(None),
@@ -105,6 +111,8 @@ impl AppState {
         let settings = self.settings();
         let config = EngineConfig {
             dns: settings.dns.clone(),
+            #[cfg(windows)]
+            vpn_dir: Some(self.vpn_dir.clone()),
         };
         let started = Engine::start(config, self.links.clone(), self.router.clone()).await;
         self.busy.store(false, Ordering::Relaxed);

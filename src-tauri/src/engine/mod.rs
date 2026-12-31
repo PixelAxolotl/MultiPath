@@ -12,6 +12,8 @@ mod privileged;
 mod sniff;
 mod tcp;
 mod udp;
+#[cfg(windows)]
+mod vpn;
 
 use std::future::Future;
 use std::io;
@@ -76,6 +78,10 @@ const TCP_WINDOW: usize = 256 * 1024;
 pub struct EngineConfig {
     /// DNS servers set on the adapter, so lookups go through MultiPath too.
     pub dns: Vec<IpAddr>,
+    /// Folder holding per-network WireGuard configs; VPN mode is on when
+    /// it holds at least one.
+    #[cfg(windows)]
+    pub vpn_dir: Option<PathBuf>,
 }
 
 pub struct Engine {
@@ -87,6 +93,8 @@ pub struct Engine {
     tunnel: privileged::Tunnel,
     #[cfg(windows)]
     prefer_ipv4: Option<PreferIpv4>,
+    #[cfg(windows)]
+    vpn: Option<vpn::Vpn>,
     #[cfg(target_os = "linux")]
     loose_rp_filter: Option<LooseRpFilter>,
     stop: watch::Sender<bool>,
@@ -100,6 +108,10 @@ impl Engine {
         links: Arc<Links>,
         router: Arc<Router>,
     ) -> io::Result<Engine> {
+        // Fail closed before any adapter exists: links stay blocked until
+        // their own tunnel is up.
+        #[cfg(windows)]
+        let vpn = start_vpn(config.vpn_dir, &links).await?;
         #[cfg(not(target_os = "macos"))]
         let (device, routes) = open_adapter(config.dns).await?;
         #[cfg(target_os = "macos")]
@@ -135,6 +147,8 @@ impl Engine {
             tunnel,
             #[cfg(windows)]
             prefer_ipv4,
+            #[cfg(windows)]
+            vpn,
             #[cfg(target_os = "linux")]
             loose_rp_filter,
             stop,
@@ -148,7 +162,7 @@ impl Engine {
     }
 
     /// Stops capturing and removes the adapter.
-    pub async fn stop(self) {
+    pub async fn stop(mut self) {
         // Routes first, so traffic goes straight back to the real networks.
         #[cfg(not(target_os = "macos"))]
         drop(self.routes);
@@ -162,8 +176,27 @@ impl Engine {
         for task in self.tasks {
             let _ = task.await;
         }
+        // Wait until no flow can dial before links may send directly again.
+        #[cfg(windows)]
+        if let Some(vpn) = self.vpn.take() {
+            vpn.stop().await;
+        }
         log::info!("engine stopped");
     }
+}
+
+/// VPN mode is on when the folder holds any config files.
+#[cfg(windows)]
+async fn start_vpn(dir: Option<PathBuf>, links: &Arc<Links>) -> io::Result<Option<vpn::Vpn>> {
+    let Some(dir) = dir else {
+        return Ok(None);
+    };
+    let configs = vpn::configs(&dir)?;
+    if configs.is_empty() {
+        return Ok(None);
+    }
+    log::info!("VPN mode on: {} config(s)", configs.len());
+    Ok(Some(vpn::start(configs, links).await?))
 }
 
 /// Creates the adapter, points its DNS at `dns` and adds the capture routes.
