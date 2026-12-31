@@ -108,7 +108,7 @@ impl Router {
                 if v6 {
                     l.carries_ipv6()
                 } else {
-                    l.info.read().unwrap().ipv4.is_some()
+                    l.egress_info().ipv4.is_some()
                 }
             })
             .filter_map(|l| {
@@ -156,7 +156,7 @@ impl Router {
                 break;
             };
             let lease = Lease::new(link.clone(), Proto::Tcp);
-            match dial::tcp(&link.info(), dest, CONNECT_TIMEOUT).await {
+            match dial::tcp(&link.egress_info(), dest, CONNECT_TIMEOUT).await {
                 Ok(stream) => return Ok((lease, stream)),
                 Err(err) => {
                     link.stats.failed.fetch_add(1, Ordering::Relaxed);
@@ -177,7 +177,7 @@ impl Router {
             let Some(link) = self.choose(v6, sticky_key, &exclude) else {
                 break;
             };
-            match dial::udp(&link.info(), v6) {
+            match dial::udp(&link.egress_info(), v6) {
                 Ok(socket) => return Ok((Lease::new(link, Proto::Udp), socket)),
                 Err(err) => {
                     link.stats.failed.fetch_add(1, Ordering::Relaxed);
@@ -198,7 +198,7 @@ fn no_link() -> io::Error {
 mod tests {
     use super::*;
     use crate::net::balancer::LinkPolicy;
-    use crate::net::links::LinkInfo;
+    use crate::net::links::{Egress, LinkInfo};
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     fn link(id: &str, v4: bool, v6: bool) -> Arc<Link> {
@@ -378,5 +378,38 @@ mod tests {
         let first = r.choose(false, Some("site"), &[]).unwrap();
         let _busy = Lease::new(first.clone(), Proto::Tcp);
         assert_ne!(r.choose(false, Some("site"), &[]).unwrap().id, first.id);
+    }
+
+    #[test]
+    fn blocked_link_is_never_chosen() {
+        let blocked = link("blocked", true, true);
+        blocked.set_egress(Egress::Blocked);
+        let r = router(vec![blocked], Policy::default());
+        assert!(r.choose(false, None, &[]).is_none());
+        assert!(r.choose(true, None, &[]).is_none());
+    }
+
+    #[test]
+    fn tunnel_is_chosen_for_ipv4_only() {
+        let tunneled = link("tunnel", true, true);
+        tunneled.set_egress(Egress::Tunnel {
+            if_index: 42,
+            ipv4: Ipv4Addr::new(10, 9, 0, 2),
+        });
+        tunneled.set_ipv6_ok(true);
+        let r = router(vec![tunneled], Policy::default());
+        assert_eq!(r.choose(false, None, &[]).unwrap().id, "tunnel");
+        assert!(r.choose(true, None, &[]).is_none());
+    }
+
+    #[test]
+    fn tunnel_offers_ipv4_on_an_ipv6_only_card() {
+        let only6 = link("only6", false, true);
+        only6.set_egress(Egress::Tunnel {
+            if_index: 42,
+            ipv4: Ipv4Addr::new(10, 9, 0, 2),
+        });
+        let r = router(vec![only6], Policy::default());
+        assert_eq!(r.choose(false, None, &[]).unwrap().id, "only6");
     }
 }

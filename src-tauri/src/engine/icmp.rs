@@ -29,7 +29,7 @@ pub async fn handle(packet: IpStackUnknownTransport, router: Arc<Router>) {
         router
             .choose(false, Some(&dest.to_string()), &[])
             .and_then(|link| {
-                let info = link.info();
+                let info = link.egress_info();
                 Some((info.if_index, info.ipv4?))
             })
     else {

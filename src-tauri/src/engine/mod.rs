@@ -45,6 +45,8 @@ use flows::FlowGuard;
 /// Name of the virtual adapter MultiPath creates. macOS names every utun
 /// itself (`utunN`), so there the adapter is known by its address.
 pub const TUN_NAME: &str = "MultiPath";
+/// Adapters created for per-network VPN tunnels; never links themselves.
+pub const VPN_TUN_PREFIX: &str = "MultiPath-WG";
 pub const TUN_V4: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 1);
 /// A unique local address, so IPv6 can be captured too.
 pub const TUN_V6: Ipv6Addr = Ipv6Addr::new(0xfd77, 0x6d70, 0, 0, 0, 0, 0, 1);

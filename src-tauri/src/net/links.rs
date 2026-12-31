@@ -42,6 +42,20 @@ pub enum HealthState {
     Down,
 }
 
+/// How a link sends traffic: straight out its own card, through a VPN
+/// tunnel adapter, or not at all.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum Egress {
+    #[default]
+    Direct,
+    Tunnel {
+        if_index: u32,
+        ipv4: Ipv4Addr,
+    },
+    Blocked,
+}
+
 #[derive(Debug)]
 pub struct Health {
     pub state: HealthState,
@@ -104,6 +118,7 @@ pub struct Rates {
 pub struct Link {
     pub id: String,
     pub info: RwLock<LinkInfo>,
+    egress: RwLock<Egress>,
     pub stats: LinkStats,
     pub health: Mutex<Health>,
     pub rates: Mutex<Rates>,
@@ -115,6 +130,7 @@ impl Link {
         Link {
             id,
             info: RwLock::new(info),
+            egress: RwLock::new(Egress::Direct),
             stats: LinkStats::default(),
             health: Mutex::new(Health::unknown()),
             rates: Mutex::new(Rates {
@@ -169,13 +185,50 @@ impl Link {
         self.info.read().unwrap().clone()
     }
 
+    pub fn egress(&self) -> Egress {
+        *self.egress.read().unwrap()
+    }
+
+    /// Sets how this link sends traffic. A new path deserves a fresh health
+    /// verdict.
+    pub fn set_egress(&self, egress: Egress) {
+        *self.egress.write().unwrap() = egress;
+        *self.health.lock().unwrap() = Health::unknown();
+    }
+
+    /// What flows and probes bind to and leave through; `info()` stays the
+    /// real card for status and for the tunnel's own encrypted socket.
+    pub fn egress_info(&self) -> LinkInfo {
+        let info = self.info();
+        match self.egress() {
+            Egress::Direct => info,
+            Egress::Tunnel { if_index, ipv4 } => LinkInfo {
+                if_index,
+                ipv4: Some(ipv4),
+                ipv6: None,
+                ..info
+            },
+            Egress::Blocked => LinkInfo {
+                ipv4: None,
+                ipv6: None,
+                ..info
+            },
+        }
+    }
+
     pub fn usable(&self) -> bool {
+        if self.egress() == Egress::Blocked {
+            return false;
+        }
         self.info.read().unwrap().present && self.health.lock().unwrap().state != HealthState::Down
     }
 
-    /// Usable for IPv6 flows: has an address, and its IPv6 was seen working.
+    /// Usable for IPv6 flows: sends directly, has an address, and its IPv6
+    /// was seen working.
     pub fn carries_ipv6(&self) -> bool {
-        self.info.read().unwrap().ipv6.is_some() && self.health.lock().unwrap().ipv6_ok
+        self.egress() == Egress::Direct
+            && self.info.read().unwrap().ipv6.is_some()
+            && self.health.lock().unwrap().ipv6_ok
     }
 
     pub fn set_ipv6_ok(&self, ok: bool) {
@@ -261,6 +314,13 @@ fn discover() -> Vec<(String, LinkInfo)> {
     netdev::get_interfaces()
         .into_iter()
         .filter(|i| !i.is_loopback() && !engine::is_tun(i))
+        .filter(|i| {
+            !i.name.starts_with(engine::VPN_TUN_PREFIX)
+                && !i
+                    .friendly_name
+                    .as_deref()
+                    .is_some_and(|name| name.starts_with(engine::VPN_TUN_PREFIX))
+        })
         // macOS lists VPN tunnels (Tailscale's among them), AirDrop and
         // bridges next to its ports, with gateways of their own; only the
         // ports are networks.
@@ -318,54 +378,18 @@ fn discover() -> Vec<(String, LinkInfo)> {
 }
 
 #[derive(Default)]
-pub struct Links {
-    list: RwLock<Vec<Arc<Link>>>,
-    /// Interface index of the network Windows routes through by default
-    /// (0 when unknown).
-    default_if: AtomicU32,
+struct LinkList {
+    links: Vec<Arc<Link>>,
+    default_egress: Egress,
 }
 
-impl Links {
-    pub fn all(&self) -> Vec<Arc<Link>> {
-        self.list.read().unwrap().clone()
-    }
-
-    pub fn present(&self) -> Vec<Arc<Link>> {
-        self.all()
-            .into_iter()
-            .filter(|l| l.info.read().unwrap().present)
-            .collect()
-    }
-
-    /// The network Windows itself would use, as last seen without MultiPath
-    /// in the way.
-    pub fn default_link(&self) -> Option<Arc<Link>> {
-        let index = self.default_if.load(Ordering::Relaxed);
-        self.all()
-            .into_iter()
-            .find(|l| l.info.read().unwrap().if_index == index)
-    }
-
-    pub fn get(&self, id: &str) -> Option<Arc<Link>> {
-        self.all().into_iter().find(|l| l.id == id)
-    }
-
-    /// Re-reads the adapters. Links keep their identity, and their counters,
-    /// across address changes, unplugging, and plugging back in.
-    /// Returns true when something changed.
-    pub fn refresh(&self) -> bool {
-        let found = discover();
-        // While MultiPath is on, the default is its own adapter, which isn't in
-        // the list; the last real default is kept then.
-        if let Ok(default) = netdev::get_default_interface() {
-            if found.iter().any(|(_, info)| info.if_index == default.index) {
-                self.default_if.store(default.index, Ordering::Relaxed);
-            }
-        }
-        let mut list = self.list.write().unwrap();
+impl LinkList {
+    /// Reconciles the stored links with freshly discovered adapters. New
+    /// links take the default egress; existing ones keep theirs.
+    fn update(&mut self, found: Vec<(String, LinkInfo)>) -> bool {
         let mut changed = false;
 
-        for link in list.iter() {
+        for link in &self.links {
             let mut info = link.info.write().unwrap();
             match found.iter().find(|(id, _)| *id == link.id) {
                 Some((_, fresh)) => {
@@ -389,12 +413,74 @@ impl Links {
         }
 
         for (id, info) in found {
-            if !list.iter().any(|l| l.id == id) {
-                list.push(Arc::new(Link::new(id, info)));
+            if !self.links.iter().any(|l| l.id == id) {
+                let link = Link::new(id, info);
+                link.set_egress(self.default_egress);
+                self.links.push(Arc::new(link));
                 changed = true;
             }
         }
         changed
+    }
+}
+
+#[derive(Default)]
+pub struct Links {
+    list: RwLock<LinkList>,
+    /// Interface index of the network Windows routes through by default
+    /// (0 when unknown).
+    default_if: AtomicU32,
+}
+
+impl Links {
+    pub fn all(&self) -> Vec<Arc<Link>> {
+        self.list.read().unwrap().links.clone()
+    }
+
+    pub fn present(&self) -> Vec<Arc<Link>> {
+        self.all()
+            .into_iter()
+            .filter(|l| l.info.read().unwrap().present)
+            .collect()
+    }
+
+    /// The network Windows itself would use, as last seen without MultiPath
+    /// in the way.
+    pub fn default_link(&self) -> Option<Arc<Link>> {
+        let index = self.default_if.load(Ordering::Relaxed);
+        self.all()
+            .into_iter()
+            .find(|l| l.info.read().unwrap().if_index == index)
+    }
+
+    pub fn get(&self, id: &str) -> Option<Arc<Link>> {
+        self.all().into_iter().find(|l| l.id == id)
+    }
+
+    /// Applies to every link, present and future. Holds the list lock while
+    /// storing it so refresh() can't add a link as Direct in between.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn set_default_egress(&self, egress: Egress) {
+        let mut list = self.list.write().unwrap();
+        list.default_egress = egress;
+        for link in &list.links {
+            link.set_egress(egress);
+        }
+    }
+
+    /// Re-reads the adapters. Links keep their identity, egress and counters,
+    /// across address changes, unplugging, and plugging back in.
+    /// Returns true when something changed.
+    pub fn refresh(&self) -> bool {
+        let found = discover();
+        // While MultiPath is on, the default is its own adapter, which isn't in
+        // the list; the last real default is kept then.
+        if let Ok(default) = netdev::get_default_interface() {
+            if found.iter().any(|(_, info)| info.if_index == default.index) {
+                self.default_if.store(default.index, Ordering::Relaxed);
+            }
+        }
+        self.list.write().unwrap().update(found)
     }
 
     /// Called once a second: turns byte counters into rates.
@@ -427,7 +513,10 @@ impl Links {
     #[cfg(test)]
     pub fn from_list(list: Vec<Arc<Link>>) -> Links {
         Links {
-            list: RwLock::new(list),
+            list: RwLock::new(LinkList {
+                links: list,
+                default_egress: Egress::Direct,
+            }),
             default_if: AtomicU32::new(0),
         }
     }
@@ -468,7 +557,7 @@ mod tests {
             description: String::new(),
             kind: "wifi",
             ipv4: Some(Ipv4Addr::new(192, 168, 1, 2)),
-            ipv6: None,
+            ipv6: Some(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
             gateway: None,
             speed_bps: None,
             present: true,
@@ -507,5 +596,86 @@ mod tests {
         assert!(!link.usable());
         link.record_success(Some(20));
         assert!(link.usable());
+    }
+
+    fn tunnel() -> Egress {
+        Egress::Tunnel {
+            if_index: 42,
+            ipv4: Ipv4Addr::new(10, 9, 0, 2),
+        }
+    }
+
+    #[test]
+    fn tunnel_replaces_address_and_index() {
+        let link = Link::new("wifi".into(), test_info());
+        link.set_egress(tunnel());
+        let info = link.egress_info();
+        assert_eq!(info.if_index, 42);
+        assert_eq!(info.ipv4, Some(Ipv4Addr::new(10, 9, 0, 2)));
+        assert_eq!(info.ipv6, None);
+        // The real card stays visible to status and the tunnel itself.
+        assert_eq!(link.info().if_index, 1);
+        assert_eq!(link.info().ipv4, Some(Ipv4Addr::new(192, 168, 1, 2)));
+    }
+
+    #[test]
+    fn set_egress_resets_health() {
+        let link = Link::new("wifi".into(), test_info());
+        link.record_success(Some(10));
+        link.set_ipv6_ok(true);
+        link.set_egress(tunnel());
+        let h = link.health.lock().unwrap();
+        assert_eq!(h.state, HealthState::Unknown);
+        assert!(h.latency_ms.is_none());
+        assert!(!h.ipv6_ok);
+    }
+
+    #[test]
+    fn new_links_take_the_default_egress() {
+        let links = Links::default();
+        links.set_default_egress(Egress::Blocked);
+        links
+            .list
+            .write()
+            .unwrap()
+            .update(vec![("wifi".into(), test_info())]);
+        let link = links.get("wifi").unwrap();
+        assert_eq!(link.egress(), Egress::Blocked);
+        assert!(!link.usable());
+        assert!(!link.carries_ipv6());
+    }
+
+    #[test]
+    fn default_egress_applies_to_links_already_present() {
+        let existing = Arc::new(Link::new("wifi".into(), test_info()));
+        existing.record_success(Some(10));
+        let links = Links::from_list(vec![existing.clone()]);
+        links.set_default_egress(Egress::Blocked);
+        assert_eq!(existing.egress(), Egress::Blocked);
+        assert!(!existing.usable());
+        assert_eq!(existing.health.lock().unwrap().state, HealthState::Unknown);
+    }
+
+    #[test]
+    fn refresh_keeps_egress_when_the_address_changes() {
+        let links = Links::default();
+        links
+            .list
+            .write()
+            .unwrap()
+            .update(vec![("wifi".into(), test_info())]);
+        let wifi = links.get("wifi").unwrap();
+        wifi.set_egress(tunnel());
+        let mut fresh = test_info();
+        fresh.ipv4 = Some(Ipv4Addr::new(192, 168, 1, 9));
+        links
+            .list
+            .write()
+            .unwrap()
+            .update(vec![("wifi".into(), fresh)]);
+        assert_eq!(wifi.egress(), tunnel());
+        assert_eq!(wifi.egress_info().if_index, 42);
+        assert_eq!(wifi.egress_info().ipv4, Some(Ipv4Addr::new(10, 9, 0, 2)));
+        assert_eq!(wifi.info().ipv4, Some(Ipv4Addr::new(192, 168, 1, 9)));
     }
 }

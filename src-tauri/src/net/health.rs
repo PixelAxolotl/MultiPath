@@ -22,7 +22,7 @@ const TARGETS_V6: [&str; 2] = ["[2606:4700:4700::1111]:443", "[2001:4860:4860::8
 /// Round-trip time of a TCP handshake through `link`, or `None` if no target
 /// answered. Uses IPv4 when the link has it, as almost every flow does.
 pub async fn probe(link: &Link) -> Option<u32> {
-    let info = link.info();
+    let info = link.egress_info();
     if info.ipv4.is_some() {
         reach(&info, TARGETS_V4).await
     } else {
@@ -34,7 +34,7 @@ pub async fn probe(link: &Link) -> Option<u32> {
 /// fail while IPv4 is fine. `None` for an IPv6-only link, which `probe`
 /// already answers for.
 async fn probe_ipv6(link: &Link) -> Option<bool> {
-    let info = link.info();
+    let info = link.egress_info();
     match (info.ipv4, info.ipv6) {
         (_, None) => Some(false),
         (None, Some(_)) => None,
@@ -44,7 +44,12 @@ async fn probe_ipv6(link: &Link) -> Option<bool> {
 
 /// Probes `link` and records the result.
 async fn check(link: &Link) {
+    let egress = link.egress();
     let (rtt, ipv6_ok) = tokio::join!(probe(link), probe_ipv6(link));
+    // An egress change resets health; a result for the old one is stale.
+    if link.egress() != egress {
+        return;
+    }
     link.set_ipv6_ok(ipv6_ok.unwrap_or(rtt.is_some()));
     match rtt {
         Some(ms) => link.record_success(Some(ms)),
@@ -53,9 +58,12 @@ async fn check(link: &Link) {
             // One miss can be a lost packet. Asking again at once, rather
             // than after the interval, takes a dead link out in seconds.
             if link.usable() {
-                match probe(link).await {
-                    Some(ms) => link.record_success(Some(ms)),
-                    None => link.record_failure(),
+                let retry = probe(link).await;
+                if link.egress() == egress {
+                    match retry {
+                        Some(ms) => link.record_success(Some(ms)),
+                        None => link.record_failure(),
+                    }
                 }
             }
         }
