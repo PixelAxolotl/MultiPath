@@ -1,5 +1,5 @@
-//! One WireGuard tunnel per network. Every link is blocked before anything
-//! else runs, so a network without a working tunnel never sends directly.
+//! One WireGuard tunnel per network. Links with a config are blocked before
+//! anything else runs, so they never send directly without a working tunnel.
 
 use std::fs;
 use std::io;
@@ -130,24 +130,33 @@ impl Drop for Vpn {
     }
 }
 
-/// Blocks DNS outside MultiPath's adapters, then starts a tunnel for every
-/// present network with a config file. Links are blocked first; one bad
+/// Applies the egress policy, blocks DNS outside MultiPath's adapters, then
+/// starts a tunnel for every present network with a config file. One bad
 /// config, unmatched name or failed adapter leaves only that network
 /// blocked and is logged without its contents.
-pub async fn start(configs: Vec<(String, PathBuf)>, links: &Arc<Links>) -> io::Result<Vpn> {
-    start_with(configs, links, || DnsGuard::block().map(Some)).await
+pub async fn start(
+    configs: Vec<(String, PathBuf)>,
+    relaxed: bool,
+    links: &Arc<Links>,
+) -> io::Result<Vpn> {
+    start_with(configs, relaxed, links, || DnsGuard::block().map(Some)).await
 }
 
 /// `block_dns` is a parameter because the real guard needs administrator
 /// rights, which tests don't have.
 async fn start_with(
     configs: Vec<(String, PathBuf)>,
+    relaxed: bool,
     links: &Arc<Links>,
     block_dns: impl FnOnce() -> io::Result<Option<DnsGuard>>,
 ) -> io::Result<Vpn> {
     links.set_egress_policy(EgressPolicy {
-        default: Egress::Blocked,
-        tunnelled: Vec::new(),
+        default: if relaxed {
+            Egress::Direct
+        } else {
+            Egress::Blocked
+        },
+        tunnelled: configs.iter().map(|(name, _)| name.clone()).collect(),
         dns_needs_tunnel: true,
     });
     let mut vpn = Vpn::new(links);
@@ -179,7 +188,9 @@ async fn add_tunnels(configs: Vec<(String, PathBuf)>, links: &Arc<Links>, vpn: &
         let config = match read_config(&path) {
             Ok(config) => config,
             Err(reason) => {
-                log::warn!("{}: {reason}", path.display());
+                let error = format!("Config error: {reason}");
+                log::warn!("{}: {error}", path.display());
+                link.set_vpn_error(Some(error));
                 continue;
             }
         };
@@ -191,10 +202,9 @@ async fn add_tunnels(configs: Vec<(String, PathBuf)>, links: &Arc<Links>, vpn: &
         match tunnel(link, config, adapter_name, index, stop_rx.clone()).await {
             Ok((if_index, route, tasks)) => {
                 if let Err(err) = vpn.permit_dns(if_index) {
-                    log::warn!(
-                        "{}: could not allow DNS through the tunnel: {err}",
-                        path.display()
-                    );
+                    let error = format!("Couldn't allow DNS through the tunnel: {err}");
+                    log::warn!("{}: {error}", path.display());
+                    link.set_vpn_error(Some(error));
                     for task in tasks {
                         task.abort();
                         let _ = task.await;
@@ -202,11 +212,16 @@ async fn add_tunnels(configs: Vec<(String, PathBuf)>, links: &Arc<Links>, vpn: &
                     continue;
                 }
                 link.set_egress(Egress::Tunnel { if_index, ipv4 });
+                link.set_vpn_error(None);
                 vpn.routes.push(route);
                 vpn.tasks.extend(tasks);
                 log::info!("{}: tunnel up on interface {if_index}", link.id);
             }
-            Err(err) => log::warn!("{}: could not start tunnel: {err}", path.display()),
+            Err(err) => {
+                let error = format!("Couldn't start the tunnel: {err}");
+                log::warn!("{}: {error}", path.display());
+                link.set_vpn_error(Some(error));
+            }
         }
     }
 }
@@ -344,8 +359,14 @@ mod tests {
         std::env::temp_dir().join(format!("multipath-vpn-{}-{name}", std::process::id()))
     }
 
-    async fn start_without_dns(configs: Vec<(String, PathBuf)>, links: &Arc<Links>) -> super::Vpn {
-        start_with(configs, links, || Ok(None)).await.unwrap()
+    async fn start_without_dns(
+        configs: Vec<(String, PathBuf)>,
+        relaxed: bool,
+        links: &Arc<Links>,
+    ) -> super::Vpn {
+        start_with(configs, relaxed, links, || Ok(None))
+            .await
+            .unwrap()
     }
 
     fn test_links(names: &[&str]) -> Arc<Links> {
@@ -420,7 +441,7 @@ mod tests {
         fs::write(dir.join("Wi-Fi.conf"), "not a wireguard config").unwrap();
         let links = test_links(&["Wi-Fi", "Ethernet"]);
 
-        let vpn = start_without_dns(configs(&dir).unwrap(), &links).await;
+        let vpn = start_without_dns(configs(&dir).unwrap(), false, &links).await;
         for link in links.all() {
             assert_eq!(link.egress(), Egress::Blocked);
             assert!(!link.usable());
@@ -440,7 +461,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("Wi-Fi.conf"), "not a wireguard config").unwrap();
         let links = test_links(&["Wi-Fi", "Ethernet"]);
-        let vpn = start_without_dns(configs(&dir).unwrap(), &links).await;
+        let vpn = start_without_dns(configs(&dir).unwrap(), false, &links).await;
         for link in links.all() {
             assert_eq!(link.egress(), Egress::Blocked);
         }
@@ -458,10 +479,51 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("Other Network.conf"), "not a wireguard config").unwrap();
         let links = test_links(&["Wi-Fi"]);
-        let vpn = start_without_dns(configs(&dir).unwrap(), &links).await;
+        let vpn = start_without_dns(configs(&dir).unwrap(), false, &links).await;
         assert_eq!(links.all()[0].egress(), Egress::Blocked);
         vpn.stop().await;
         assert_eq!(links.all()[0].egress(), Egress::Direct);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn relaxed_leaves_networks_without_a_config_direct() {
+        let dir = temp_dir("relaxed");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Wi-Fi.conf"), "not a wireguard config").unwrap();
+        let links = test_links(&["Wi-Fi", "Ethernet"]);
+
+        let vpn = start_without_dns(configs(&dir).unwrap(), true, &links).await;
+        assert_eq!(links.get("Wi-Fi").unwrap().egress(), Egress::Blocked);
+        assert_eq!(links.get("Ethernet").unwrap().egress(), Egress::Direct);
+        assert!(links.dns_needs_tunnel());
+        vpn.stop().await;
+
+        let vpn = start_without_dns(configs(&dir).unwrap(), false, &links).await;
+        for link in links.all() {
+            assert_eq!(link.egress(), Egress::Blocked);
+        }
+        vpn.stop().await;
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_config_says_why() {
+        let dir = temp_dir("error");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let text = "not a wireguard config SECRET-MARKER";
+        fs::write(dir.join("Wi-Fi.conf"), text).unwrap();
+        let links = test_links(&["Wi-Fi"]);
+        let wifi = links.get("Wi-Fi").unwrap();
+
+        let vpn = start_without_dns(configs(&dir).unwrap(), false, &links).await;
+        let error = wifi.vpn_error().expect("failed config should say why");
+        assert!(!error.contains(text));
+        assert!(!error.contains("SECRET-MARKER"));
+        vpn.stop().await;
+        assert_eq!(wifi.vpn_error(), None);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -473,7 +535,7 @@ mod tests {
         fs::write(dir.join("Wi-Fi.conf"), "not a wireguard config").unwrap();
         let links = test_links(&["Wi-Fi", "Ethernet"]);
         let denied = || Err(std::io::ErrorKind::PermissionDenied.into());
-        let result = start_with(configs(&dir).unwrap(), &links, denied).await;
+        let result = start_with(configs(&dir).unwrap(), false, &links, denied).await;
         assert!(result.is_err());
         for link in links.all() {
             assert_eq!(link.egress(), Egress::Direct);

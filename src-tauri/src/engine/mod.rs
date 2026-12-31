@@ -75,13 +75,19 @@ const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Larger than the stack's 16 KB default, which caps a flow's throughput.
 const TCP_WINDOW: usize = 256 * 1024;
 
+#[cfg(windows)]
+pub struct VpnConfig {
+    pub dir: PathBuf,
+    pub relaxed: bool,
+}
+
 pub struct EngineConfig {
     /// DNS servers set on the adapter, so lookups go through MultiPath too.
     pub dns: Vec<IpAddr>,
-    /// Folder holding per-network WireGuard configs; VPN mode is on when
-    /// it holds at least one.
+    /// Per-network WireGuard configs; VPN mode is on when the folder holds
+    /// at least one.
     #[cfg(windows)]
-    pub vpn_dir: Option<PathBuf>,
+    pub vpn: Option<VpnConfig>,
 }
 
 pub struct Engine {
@@ -108,10 +114,10 @@ impl Engine {
         links: Arc<Links>,
         router: Arc<Router>,
     ) -> io::Result<Engine> {
-        // Fail closed before any adapter exists: links stay blocked until
-        // their own tunnel is up.
+        // Fail closed before any adapter exists: links with a config stay
+        // blocked until their own tunnel is up.
         #[cfg(windows)]
-        let vpn = start_vpn(config.vpn_dir, &links).await?;
+        let vpn = start_vpn(config.vpn, &links).await?;
         #[cfg(not(target_os = "macos"))]
         let (device, routes) = open_adapter(config.dns).await?;
         #[cfg(target_os = "macos")]
@@ -197,16 +203,16 @@ impl Engine {
 
 /// VPN mode is on when the folder holds any config files.
 #[cfg(windows)]
-async fn start_vpn(dir: Option<PathBuf>, links: &Arc<Links>) -> io::Result<Option<vpn::Vpn>> {
-    let Some(dir) = dir else {
+async fn start_vpn(config: Option<VpnConfig>, links: &Arc<Links>) -> io::Result<Option<vpn::Vpn>> {
+    let Some(config) = config else {
         return Ok(None);
     };
-    let configs = vpn::configs(&dir)?;
+    let configs = vpn::configs(&config.dir)?;
     if configs.is_empty() {
         return Ok(None);
     }
     log::info!("VPN mode on: {} config(s)", configs.len());
-    Ok(Some(vpn::start(configs, links).await?))
+    Ok(Some(vpn::start(configs, config.relaxed, links).await?))
 }
 
 /// Creates the adapter, points its DNS at `dns` and adds the capture routes.

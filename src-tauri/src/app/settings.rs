@@ -25,6 +25,16 @@ impl Default for LinkPrefs {
     }
 }
 
+/// What a network without a VPN config does while VPN mode is on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum VpnMode {
+    #[default]
+    Lockdown,
+    Relaxed,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
@@ -45,6 +55,9 @@ pub struct Settings {
     /// Leave networks that aren't there (unplugged, not connected) out of the
     /// popup's list.
     pub hide_unavailable: bool,
+    /// What networks without a VPN config do while VPN mode is on.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub vpn_mode: VpnMode,
 }
 
 impl Default for Settings {
@@ -59,6 +72,7 @@ impl Default for Settings {
             dns: vec!["8.8.8.8".parse().unwrap(), "1.1.1.1".parse().unwrap()],
             check_updates: false,
             hide_unavailable: false,
+            vpn_mode: VpnMode::default(),
         }
     }
 }
@@ -129,5 +143,21 @@ mod tests {
         assert!(!old.hide_unavailable);
         let chosen: Settings = serde_json::from_str(r#"{"hideUnavailable":true}"#).unwrap();
         assert!(chosen.hide_unavailable);
+    }
+
+    #[test]
+    fn lockdown_unless_chosen() {
+        let old: Settings = serde_json::from_str(r#"{"on":false}"#).unwrap();
+        assert_eq!(old.vpn_mode, VpnMode::Lockdown);
+        let chosen: Settings = serde_json::from_str(r#"{"vpnMode":"relaxed"}"#).unwrap();
+        assert_eq!(chosen.vpn_mode, VpnMode::Relaxed);
+        assert_eq!(
+            serde_json::to_string(&VpnMode::Lockdown).unwrap(),
+            "\"lockdown\""
+        );
+        assert_eq!(
+            serde_json::to_string(&VpnMode::Relaxed).unwrap(),
+            "\"relaxed\""
+        );
     }
 }

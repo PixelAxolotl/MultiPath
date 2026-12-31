@@ -10,7 +10,11 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 use super::settings::Settings;
+#[cfg(windows)]
+use super::settings::VpnMode;
 use super::usage::Usage;
+#[cfg(windows)]
+use crate::engine::VpnConfig;
 use crate::engine::{Engine, EngineConfig, Flows};
 use crate::net::links::Links;
 use crate::net::router::Router;
@@ -112,7 +116,10 @@ impl AppState {
         let config = EngineConfig {
             dns: settings.dns.clone(),
             #[cfg(windows)]
-            vpn_dir: Some(self.vpn_dir.clone()),
+            vpn: Some(VpnConfig {
+                dir: self.vpn_dir.clone(),
+                relaxed: settings.vpn_mode == VpnMode::Relaxed,
+            }),
         };
         let started = Engine::start(config, self.links.clone(), self.router.clone()).await;
         self.busy.store(false, Ordering::Relaxed);
