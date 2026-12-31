@@ -141,9 +141,8 @@ pub fn vpn_status(
             status("failed", Some(error.unwrap_or(RESTART_TO_CONNECT)))
         }
         Egress::Blocked => status("blocked", None),
-        Egress::Direct if file.is_some() => {
-            status("failed", Some(error.unwrap_or(RESTART_TO_CONNECT)))
-        }
+        // Even with a config, if its file arrived after turning on: the
+        // network does send directly, so say so.
         Egress::Direct => status("direct", None),
     }
 }
@@ -521,6 +520,18 @@ mod tests {
                 None
             ),
             expect("direct", None, None)
+        );
+        assert_eq!(
+            vpn_status(
+                true,
+                true,
+                true,
+                Egress::Direct,
+                HealthState::Up,
+                Some("home.conf"),
+                None
+            ),
+            expect("direct", Some("home.conf"), None)
         );
     }
 

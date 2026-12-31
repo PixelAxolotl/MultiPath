@@ -187,8 +187,15 @@ impl AppState {
 
     /// Applies settings the engine only reads at start (DNS, VPN).
     pub async fn restart(&self) -> Result<(), String> {
+        self.restart_if(|_| true).await
+    }
+
+    /// Restarts a running engine if `needed` still holds once any start or
+    /// stop under way is done; asking earlier would miss an engine that is
+    /// starting with the old settings.
+    pub async fn restart_if(&self, needed: impl FnOnce(&Links) -> bool) -> Result<(), String> {
         let _lifecycle = self.lifecycle.lock().await;
-        if !self.is_on() {
+        if !self.is_on() || !needed(&self.links) {
             return Ok(());
         }
         self.turn_off_locked(false).await;

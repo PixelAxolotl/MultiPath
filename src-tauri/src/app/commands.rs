@@ -149,10 +149,10 @@ pub async fn set_option(app: AppHandle, change: OptionChange) -> Result<Status, 
     });
     let after = state.settings();
     // The adapter's DNS servers and the VPN mode are read when the engine starts.
-    let mode_changed =
-        before.vpn_mode != after.vpn_mode && state.is_on() && state.links.dns_needs_tunnel();
-    if before.dns != after.dns || mode_changed {
+    if before.dns != after.dns {
         state.restart().await?;
+    } else if before.vpn_mode != after.vpn_mode {
+        state.restart_if(|links| links.dns_needs_tunnel()).await?;
     }
     Ok(current(&app))
 }
@@ -160,9 +160,6 @@ pub async fn set_option(app: AppHandle, change: OptionChange) -> Result<Status, 
 /// Restarts a running engine after its VPN configs changed.
 #[cfg(windows)]
 async fn restart_for_vpn(app: &AppHandle, state: &AppState) -> Result<(), String> {
-    if !state.is_on() {
-        return Ok(());
-    }
     if let Err(err) = state.restart().await {
         ticker::publish(app);
         return Err(err);
