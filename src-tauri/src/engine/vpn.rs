@@ -113,7 +113,7 @@ impl Drop for Vpn {
 /// Starts a tunnel for every present network with a config file. Links are
 /// blocked first; one bad config, unmatched name or failed adapter leaves
 /// only that network blocked and is logged without its contents.
-pub async fn start(configs: Vec<(String, PathBuf)>, links: &Arc<Links>) -> io::Result<Vpn> {
+pub async fn start(configs: Vec<(String, PathBuf)>, links: &Arc<Links>) -> Vpn {
     links.set_default_egress(Egress::Blocked);
     let (stop, stop_rx) = watch::channel(false);
     let mut vpn = Vpn {
@@ -162,7 +162,7 @@ pub async fn start(configs: Vec<(String, PathBuf)>, links: &Arc<Links>) -> io::R
             Err(err) => log::warn!("{}: could not start tunnel: {err}", path.display()),
         }
     }
-    Ok(vpn)
+    vpn
 }
 
 fn read_config(path: &Path) -> Result<WgConfig, String> {
@@ -219,6 +219,7 @@ async fn tunnel(
     );
     let (to_pump, from_adapter) = mpsc::channel(CHANNEL_CAPACITY);
     let (to_adapter, from_pump) = mpsc::channel(CHANNEL_CAPACITY);
+    let device = Arc::new(device);
     let tasks = vec![
         tokio::spawn(pump::run(
             tunn,
@@ -227,43 +228,56 @@ async fn tunnel(
             to_adapter,
             stop.clone(),
         )),
-        tokio::spawn(bridge(device, to_pump, from_pump, stop)),
+        tokio::spawn(read_adapter(device.clone(), to_pump, stop.clone())),
+        tokio::spawn(write_adapter(device, from_pump, stop)),
     ];
     Ok((if_index, route, tasks))
 }
 
-/// Copies packets between the tunnel adapter and the pump's channels.
-async fn bridge(
-    device: tun::AsyncDevice,
+// A cancelled Wintun read parks a blocking thread, so reads get their own task and only stop cancels one.
+async fn read_adapter(
+    device: Arc<tun::AsyncDevice>,
     to_pump: mpsc::Sender<Vec<u8>>,
-    mut from_pump: mpsc::Receiver<Vec<u8>>,
     mut stop: watch::Receiver<bool>,
 ) {
     let mut buf = vec![0u8; PACKET_BUF];
     loop {
-        if *stop.borrow() {
-            break;
-        }
-        tokio::select! {
-            changed = stop.changed() => {
-                if changed.is_err() || *stop.borrow() {
-                    break;
-                }
-            }
-            read = device.recv(&mut buf) => match read {
-                Ok(len) => match to_pump.try_send(buf[..len].to_vec()) {
-                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-                    Err(mpsc::error::TrySendError::Closed(_)) => break,
-                },
-                Err(err) => {
-                    log::debug!("vpn adapter read failed: {err}");
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
+        let read = tokio::select! {
+            _ = super::stopped(&mut stop) => break,
+            read = device.recv(&mut buf) => read,
+        };
+        match read {
+            Ok(len) => match to_pump.try_send(buf[..len].to_vec()) {
+                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                Err(mpsc::error::TrySendError::Closed(_)) => break,
             },
-            packet = from_pump.recv() => {
-                let Some(packet) = packet else { break };
+            Err(err) => {
+                log::debug!("vpn adapter read failed: {err}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+}
+
+// Writes get their own task too, so a slow adapter write never holds up reads.
+async fn write_adapter(
+    device: Arc<tun::AsyncDevice>,
+    mut from_pump: mpsc::Receiver<Vec<u8>>,
+    mut stop: watch::Receiver<bool>,
+) {
+    loop {
+        let packet = tokio::select! {
+            _ = super::stopped(&mut stop) => break,
+            packet = from_pump.recv() => match packet {
+                Some(packet) => packet,
+                None => break,
+            },
+        };
+        tokio::select! {
+            _ = super::stopped(&mut stop) => break,
+            result = device.send(&packet) => {
                 // A transient write error must not end the tunnel task.
-                if let Err(err) = device.send(&packet).await {
+                if let Err(err) = result {
                     log::debug!("vpn adapter write failed: {err}");
                 }
             }
@@ -356,7 +370,7 @@ mod tests {
         fs::write(dir.join("Wi-Fi.conf"), "not a wireguard config").unwrap();
         let links = test_links(&["Wi-Fi", "Ethernet"]);
 
-        let vpn = start(configs(&dir).unwrap(), &links).await.unwrap();
+        let vpn = start(configs(&dir).unwrap(), &links).await;
         for link in links.all() {
             assert_eq!(link.egress(), Egress::Blocked);
             assert!(!link.usable());
@@ -376,7 +390,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("Wi-Fi.conf"), "not a wireguard config").unwrap();
         let links = test_links(&["Wi-Fi", "Ethernet"]);
-        let vpn = start(configs(&dir).unwrap(), &links).await.unwrap();
+        let vpn = start(configs(&dir).unwrap(), &links).await;
         for link in links.all() {
             assert_eq!(link.egress(), Egress::Blocked);
         }
@@ -394,7 +408,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("Other Network.conf"), "not a wireguard config").unwrap();
         let links = test_links(&["Wi-Fi"]);
-        let vpn = start(configs(&dir).unwrap(), &links).await.unwrap();
+        let vpn = start(configs(&dir).unwrap(), &links).await;
         assert_eq!(links.all()[0].egress(), Egress::Blocked);
         vpn.stop().await;
         assert_eq!(links.all()[0].egress(), Egress::Direct);

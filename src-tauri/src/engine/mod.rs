@@ -196,7 +196,7 @@ async fn start_vpn(dir: Option<PathBuf>, links: &Arc<Links>) -> io::Result<Optio
         return Ok(None);
     }
     log::info!("VPN mode on: {} config(s)", configs.len());
-    Ok(Some(vpn::start(configs, links).await?))
+    Ok(Some(vpn::start(configs, links).await))
 }
 
 /// Creates the adapter, points its DNS at `dns` and adds the capture routes.
