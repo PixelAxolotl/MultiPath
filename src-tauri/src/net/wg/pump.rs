@@ -1,3 +1,6 @@
+//! Carries packets between a virtual adapter and its WireGuard peer over one
+//! pinned UDP socket: boringtun does the crypto, this just moves the bytes.
+
 use boringtun::noise::{errors::WireGuardError, Tunn, TunnResult};
 use std::time::Duration;
 use tokio::{
@@ -28,8 +31,8 @@ async fn restart(tunn: &mut Tunn, socket: &UdpSocket, buf: &mut [u8]) {
     }
 }
 
-/// Carries packets between the adapter channels and the connected peer socket until
-/// `stop` turns true, a sender is dropped, or the adapter side closes.
+/// Pumps packets between the adapter channels and the connected peer socket until
+/// `stop` is set or its sender is dropped, or either adapter channel is closed.
 pub async fn run(
     mut tunn: Tunn,
     socket: UdpSocket,

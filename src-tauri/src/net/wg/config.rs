@@ -1,3 +1,6 @@
+//! Reads one WireGuard provider config file. The keys in it are secrets, so
+//! errors name fields only and a parsed config must never be logged.
+
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::net::{Ipv4Addr, SocketAddrV4};
 
@@ -19,10 +22,12 @@ fn key32(value: &str, field: &str) -> Result<[u8; 32], String> {
     decoded.try_into().map_err(|_| format!("invalid {field}"))
 }
 
+/// Parses one WireGuard config file; errors name fields, never values (they may be keys).
 pub fn parse(text: &str) -> Result<WgConfig, String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let (mut section, mut peers) = (String::new(), 0usize);
     let (mut private, mut address, mut mtu) = (None, None, None);
+    let mut seen_address = false;
     let (mut public, mut preshared, mut endpoint) = (None, None, None);
 
     for raw in text.lines() {
@@ -45,19 +50,18 @@ pub fn parse(text: &str) -> Result<WgConfig, String> {
         let (key, value) = (key.trim().to_ascii_lowercase(), value.trim());
         match (section.as_str(), key.as_str()) {
             ("interface", "privatekey") => private = Some(value.to_owned()),
+            // Files may repeat Address (one line per family); keep the first IPv4
+            // found over all of them, and never fail on an IPv6-only line.
             ("interface", "address") => {
-                address = Some(
-                    value
-                        .split(',')
-                        .filter_map(|part| {
-                            part.trim()
-                                .split('/')
-                                .next()
-                                .and_then(|ip| ip.trim().parse::<Ipv4Addr>().ok())
-                        })
-                        .next()
-                        .ok_or_else(|| "invalid Address".to_owned())?,
-                )
+                seen_address = true;
+                if address.is_none() {
+                    address = value.split(',').find_map(|part| {
+                        part.trim()
+                            .split('/')
+                            .next()
+                            .and_then(|ip| ip.trim().parse::<Ipv4Addr>().ok())
+                    });
+                }
             }
             ("interface", "mtu") => {
                 let mtu_value: u16 = value.parse().map_err(|_| "invalid MTU".to_owned())?;
@@ -88,9 +92,14 @@ pub fn parse(text: &str) -> Result<WgConfig, String> {
     let public = public
         .as_deref()
         .ok_or_else(|| "missing PublicKey".to_owned())?;
+    let address = match (address, seen_address) {
+        (Some(address), _) => address,
+        (None, true) => return Err("no IPv4 Address".to_owned()),
+        (None, false) => return Err("missing Address".to_owned()),
+    };
     Ok(WgConfig {
         private_key: key32(private, "PrivateKey")?,
-        address: address.ok_or_else(|| "missing Address".to_owned())?,
+        address,
         peer_public_key: key32(public, "PublicKey")?,
         preshared_key: preshared,
         endpoint: endpoint.ok_or_else(|| "missing Endpoint".to_owned())?,
@@ -168,6 +177,33 @@ mod tests {
         assert!(parse(&two).is_err());
         assert!(parse(&config(&private, &public, "MTU = 1501", "")).is_err());
         assert!(parse(&config(&private, &public, "MTU = 575", "")).is_err());
+    }
+
+    #[test]
+    fn accepts_several_address_lines() {
+        let private = STANDARD.encode(fresh_key());
+        let public = STANDARD.encode(fresh_key());
+        let with = |addresses: &str| {
+            format!(
+                "[Interface]\nPrivateKey = {private}\n{addresses}[Peer]\nPublicKey = {public}\nEndpoint = 192.0.2.1:51820\n"
+            )
+        };
+        let v4_first = with("Address = 10.64.0.2/32\nAddress = fc00::2/128\n");
+        assert_eq!(
+            parse(&v4_first).unwrap().address,
+            Ipv4Addr::new(10, 64, 0, 2)
+        );
+        let v6_first = with("Address = fc00::2/128\nAddress = 10.64.0.2/32\n");
+        assert_eq!(
+            parse(&v6_first).unwrap().address,
+            Ipv4Addr::new(10, 64, 0, 2)
+        );
+        let v6_only = with("Address = fc00::2/128\n");
+        assert_eq!(parse(&v6_only).err().expect("must fail"), "no IPv4 Address");
+        assert_eq!(
+            parse(&with("")).err().expect("must fail"),
+            "missing Address"
+        );
     }
 
     #[test]
