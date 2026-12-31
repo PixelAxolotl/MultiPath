@@ -12,3 +12,5 @@ pub mod status;
 pub mod ticker;
 pub mod tray;
 pub mod usage;
+#[cfg(windows)]
+pub mod vpn;

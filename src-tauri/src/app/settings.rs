@@ -13,6 +13,8 @@ pub struct LinkPrefs {
     /// Relative share of new connections, 1 to 10.
     pub weight: u32,
     pub label: Option<String>,
+    /// Original name of the attached VPN config, for display only.
+    pub vpn_file: Option<String>,
 }
 
 impl Default for LinkPrefs {
@@ -21,6 +23,7 @@ impl Default for LinkPrefs {
             enabled: true,
             weight: 5,
             label: None,
+            vpn_file: None,
         }
     }
 }
@@ -143,6 +146,12 @@ mod tests {
         assert!(!old.hide_unavailable);
         let chosen: Settings = serde_json::from_str(r#"{"hideUnavailable":true}"#).unwrap();
         assert!(chosen.hide_unavailable);
+    }
+
+    #[test]
+    fn old_link_prefs_have_no_vpn_file() {
+        let prefs: LinkPrefs = serde_json::from_str(r#"{"enabled":true,"weight":5}"#).unwrap();
+        assert_eq!(prefs.vpn_file, None);
     }
 
     #[test]

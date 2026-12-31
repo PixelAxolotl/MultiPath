@@ -37,9 +37,13 @@ pub struct AppState {
     settings_path: PathBuf,
     #[cfg(windows)]
     vpn_dir: PathBuf,
+    #[cfg(windows)]
+    pub vpn_picking: AtomicBool,
     pub usage: Mutex<Usage>,
     usage_path: PathBuf,
     engine: tokio::sync::Mutex<Option<Engine>>,
+    /// Serialises starting, stopping and restarting the engine.
+    lifecycle: tokio::sync::Mutex<()>,
     /// The running engine's flows, readable without waiting on the engine lock.
     pub flows: RwLock<Option<Arc<Flows>>>,
     /// Turning on or off is under way.
@@ -69,9 +73,12 @@ impl AppState {
             settings_path,
             #[cfg(windows)]
             vpn_dir,
+            #[cfg(windows)]
+            vpn_picking: AtomicBool::new(false),
             usage: Mutex::new(Usage::load(&usage_path)),
             usage_path,
             engine: tokio::sync::Mutex::new(None),
+            lifecycle: tokio::sync::Mutex::new(()),
             flows: RwLock::new(None),
             busy: AtomicBool::new(false),
             error: Mutex::new(None),
@@ -105,8 +112,18 @@ impl AppState {
         self.usage.lock().unwrap().save(&self.usage_path);
     }
 
+    #[cfg(windows)]
+    pub fn vpn_dir(&self) -> &std::path::Path {
+        &self.vpn_dir
+    }
+
     /// Starts capturing. Needs administrator rights.
     pub async fn turn_on(&self) -> Result<(), String> {
+        let _lifecycle = self.lifecycle.lock().await;
+        self.turn_on_locked().await
+    }
+
+    async fn turn_on_locked(&self) -> Result<(), String> {
         let mut engine = self.engine.lock().await;
         if engine.is_some() {
             return Ok(());
@@ -144,6 +161,11 @@ impl AppState {
     /// Stops capturing. `remember` records that the user turned it off, so
     /// it stays off at the next start.
     pub async fn turn_off(&self, remember: bool) {
+        let _lifecycle = self.lifecycle.lock().await;
+        self.turn_off_locked(remember).await;
+    }
+
+    async fn turn_off_locked(&self, remember: bool) {
         let mut engine = self.engine.lock().await;
         if let Some(running) = engine.take() {
             self.busy.store(true, Ordering::Relaxed);
@@ -163,13 +185,14 @@ impl AppState {
         *self.flow_counts.lock().unwrap() = FlowCounts::default();
     }
 
-    /// Applies settings the engine only reads at start (DNS).
+    /// Applies settings the engine only reads at start (DNS, VPN).
     pub async fn restart(&self) -> Result<(), String> {
+        let _lifecycle = self.lifecycle.lock().await;
         if !self.is_on() {
             return Ok(());
         }
-        self.turn_off(false).await;
-        self.turn_on().await
+        self.turn_off_locked(false).await;
+        self.turn_on_locked().await
     }
 
     /// Cleans up after the packet stack stopped by itself, which would

@@ -8,7 +8,7 @@ use serde::Deserialize;
 use tauri::{AppHandle, Manager, State};
 
 use super::autostart;
-use super::settings::LinkPrefs;
+use super::settings::{LinkPrefs, VpnMode};
 use super::state::AppState;
 use super::status::{self, Connection, Status};
 use super::ticker;
@@ -98,6 +98,7 @@ pub struct OptionChange {
     pub start_on_login: Option<bool>,
     pub check_updates: Option<bool>,
     pub hide_unavailable: Option<bool>,
+    pub vpn_mode: Option<VpnMode>,
 }
 
 /// Parses DNS servers typed by the user; empty entries are skipped.
@@ -142,13 +143,128 @@ pub async fn set_option(app: AppHandle, change: OptionChange) -> Result<Status, 
         if let Some(hide_unavailable) = change.hide_unavailable {
             s.hide_unavailable = hide_unavailable;
         }
+        if let Some(vpn_mode) = change.vpn_mode {
+            s.vpn_mode = vpn_mode;
+        }
     });
     let after = state.settings();
-    // The adapter's DNS servers are set when it's created.
-    if before.dns != after.dns {
+    // The adapter's DNS servers and the VPN mode are read when the engine starts.
+    let mode_changed =
+        before.vpn_mode != after.vpn_mode && state.is_on() && state.links.dns_needs_tunnel();
+    if before.dns != after.dns || mode_changed {
         state.restart().await?;
     }
     Ok(current(&app))
+}
+
+/// Restarts a running engine after its VPN configs changed.
+#[cfg(windows)]
+async fn restart_for_vpn(app: &AppHandle, state: &AppState) -> Result<(), String> {
+    if !state.is_on() {
+        return Ok(());
+    }
+    if let Err(err) = state.restart().await {
+        ticker::publish(app);
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn pick_config(app: &AppHandle) -> Result<Option<std::path::PathBuf>, String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut dialog = app
+            .dialog()
+            .file()
+            .add_filter("WireGuard config", &["conf"]);
+        if let Some(window) = app.get_webview_window(super::popup::LABEL) {
+            dialog = dialog.set_parent(&window);
+        }
+        match dialog.blocking_pick_file() {
+            None => Ok(None),
+            Some(file) => file
+                .into_path()
+                .map(Some)
+                .map_err(|err| format!("Couldn't use the picked file: {err}")),
+        }
+    })
+    .await
+    .map_err(|err| format!("Couldn't open the file picker: {err}"))?
+}
+
+#[cfg(windows)]
+async fn attach_vpn_impl(app: &AppHandle, id: String) -> Result<Status, String> {
+    let state = app.state::<AppState>();
+    let Some(link) = state.links.get(&id) else {
+        return Err(format!("no network {id}"));
+    };
+    let adapter = link.info().name;
+    let dir = state.vpn_dir().to_path_buf();
+    if state.vpn_picking.swap(true, Ordering::AcqRel) {
+        return Err("A VPN config picker is already open".into());
+    }
+    let picked = pick_config(app).await;
+    state.vpn_picking.store(false, Ordering::Release);
+    let Some(source) = picked? else {
+        return Ok(current(app));
+    };
+    let original = source
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| format!("{adapter}.conf"));
+    super::vpn::attach(&dir, &adapter, &source)?;
+    state.update_settings(|s| {
+        s.links.entry(id.clone()).or_default().vpn_file = Some(original);
+    });
+    restart_for_vpn(app, &state).await?;
+    Ok(current(app))
+}
+
+#[cfg(windows)]
+async fn detach_vpn_impl(app: &AppHandle, id: String) -> Result<Status, String> {
+    let state = app.state::<AppState>();
+    let Some(link) = state.links.get(&id) else {
+        return Err(format!("no network {id}"));
+    };
+    let adapter = link.info().name;
+    let dir = state.vpn_dir().to_path_buf();
+    super::vpn::detach(&dir, &adapter).map_err(|err| err.to_string())?;
+    state.update_settings(|s| {
+        if let Some(prefs) = s.links.get_mut(&id) {
+            prefs.vpn_file = None;
+        }
+    });
+    restart_for_vpn(app, &state).await?;
+    Ok(current(app))
+}
+
+#[tauri::command]
+pub async fn attach_vpn(app: AppHandle, id: String) -> Result<Status, String> {
+    #[cfg(windows)]
+    {
+        attach_vpn_impl(&app, id).await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, id);
+        Err("VPN configs work only on Windows".into())
+    }
+}
+
+#[tauri::command]
+pub async fn detach_vpn(app: AppHandle, id: String) -> Result<Status, String> {
+    #[cfg(windows)]
+    {
+        detach_vpn_impl(&app, id).await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, id);
+        Err("VPN configs work only on Windows".into())
+    }
 }
 
 #[tauri::command]
@@ -190,5 +306,7 @@ mod tests {
         assert_eq!(change.check_updates, Some(true));
         let change: OptionChange = serde_json::from_str(r#"{"hideUnavailable":true}"#).unwrap();
         assert_eq!(change.hide_unavailable, Some(true));
+        let change: OptionChange = serde_json::from_str(r#"{"vpnMode":"relaxed"}"#).unwrap();
+        assert_eq!(change.vpn_mode, Some(VpnMode::Relaxed));
     }
 }

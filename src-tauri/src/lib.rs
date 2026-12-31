@@ -48,12 +48,15 @@ pub fn run() {
         }
     };
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         // Signed self-updates: the popup checks, the user confirms, the
         // plugin verifies the download's signature, then it's installed and
         // MultiPath restarts.
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_process::init());
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_dialog::init());
+    builder
         .manage(popup::PopupState::default())
         .invoke_handler(tauri::generate_handler![
             popup::fit_popup,
@@ -63,6 +66,8 @@ pub fn run() {
             commands::set_link_enabled,
             commands::set_link_weight,
             commands::set_option,
+            commands::attach_vpn,
+            commands::detach_vpn,
             commands::list_connections,
             commands::prepare_update_install,
         ])

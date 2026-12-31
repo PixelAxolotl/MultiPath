@@ -6,9 +6,10 @@ use std::time::Instant;
 
 use serde::Serialize;
 
+use super::settings::VpnMode;
 use super::state::AppState;
 use crate::engine::{TUN_V4, TUN_V6};
-use crate::net::links::HealthState;
+use crate::net::links::{Egress, HealthState};
 use crate::net::router::Proto;
 use crate::sys;
 
@@ -62,6 +63,15 @@ pub struct LinkStatus {
     /// Percent of the current traffic, for the share ring.
     pub share: u8,
     pub connections: u32,
+    pub vpn: VpnStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VpnStatus {
+    pub state: &'static str,
+    pub file: Option<String>,
+    pub reason: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -74,6 +84,7 @@ pub struct SettingsStatus {
     pub start_on_login: bool,
     pub check_updates: bool,
     pub hide_unavailable: bool,
+    pub vpn_mode: VpnMode,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -97,6 +108,45 @@ pub struct Connection {
 
 /// Below this much download, in bytes/s, the ring shows connections instead.
 const IDLE_RATE: u64 = 4 * 1024;
+/// Why a tunnel is up but its probes fail.
+const NO_ANSWER: &str = "The VPN server isn't answering";
+/// A config was added after MultiPath turned on, so its tunnel wasn't started.
+const RESTART_TO_CONNECT: &str = "Turn MultiPath off and on to connect this VPN";
+
+/// The VPN state shown for one network.
+pub fn vpn_status(
+    on: bool,
+    vpn_mode_on: bool,
+    present: bool,
+    egress: Egress,
+    health: HealthState,
+    file: Option<&str>,
+    error: Option<&str>,
+) -> VpnStatus {
+    let status = |state, reason: Option<&str>| VpnStatus {
+        state,
+        file: file.map(str::to_owned),
+        reason: reason.map(str::to_owned),
+    };
+    if !present || !on || !vpn_mode_on {
+        return status(if file.is_some() { "ready" } else { "none" }, None);
+    }
+    match egress {
+        Egress::Tunnel { .. } => match health {
+            HealthState::Unknown => status("connecting", None),
+            HealthState::Up => status("connected", None),
+            HealthState::Down => status("failed", Some(NO_ANSWER)),
+        },
+        Egress::Blocked if file.is_some() => {
+            status("failed", Some(error.unwrap_or(RESTART_TO_CONNECT)))
+        }
+        Egress::Blocked => status("blocked", None),
+        Egress::Direct if file.is_some() => {
+            status("failed", Some(error.unwrap_or(RESTART_TO_CONNECT)))
+        }
+        Egress::Direct => status("direct", None),
+    }
+}
 
 /// Each value's share of the total as whole percents that add up to 100
 /// (largest remainder), or all zeros when there's nothing to share.
@@ -126,6 +176,19 @@ pub fn percents(values: &[u64]) -> Vec<u8> {
 pub fn build(state: &AppState) -> Status {
     let settings = state.settings();
     let default_id = state.links.default_link().map(|l| l.id.clone());
+    let flows = state.flows.read().unwrap().clone();
+    let on = flows.is_some();
+    let vpn_mode_on = state.links.dns_needs_tunnel();
+    #[cfg(windows)]
+    let vpn_configs = match super::vpn::config_names(state.vpn_dir()) {
+        Ok(names) => names,
+        Err(err) => {
+            log::debug!("couldn't read VPN configs: {err}");
+            Vec::new()
+        }
+    };
+    #[cfg(not(windows))]
+    let vpn_configs: Vec<String> = Vec::new();
     let mut links: Vec<LinkStatus> = state
         .links
         .all()
@@ -141,6 +204,25 @@ pub fn build(state: &AppState) -> Status {
                 let r = link.rates.lock().unwrap();
                 (r.rx_rate, r.tx_rate)
             };
+            let vpn_file = vpn_configs
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&info.name))
+                .then(|| {
+                    prefs
+                        .vpn_file
+                        .clone()
+                        .unwrap_or_else(|| format!("{}.conf", info.name))
+                });
+            let vpn_error = link.vpn_error();
+            let vpn = vpn_status(
+                on,
+                vpn_mode_on,
+                info.present,
+                link.egress(),
+                health,
+                vpn_file.as_deref(),
+                vpn_error.as_deref(),
+            );
             LinkStatus {
                 id: link.id.clone(),
                 name: prefs.label.clone().unwrap_or(info.name),
@@ -167,6 +249,7 @@ pub fn build(state: &AppState) -> Status {
                 share: 0,
                 connections: link.stats.tcp_active.load(Ordering::Relaxed)
                     + link.stats.udp_active.load(Ordering::Relaxed),
+                vpn,
             }
         })
         .collect();
@@ -183,16 +266,15 @@ pub fn build(state: &AppState) -> Status {
     // The default network first, then connected ones, as in the design.
     links.sort_by_key(|l| (!l.is_default, !l.present));
 
-    let flows = state.flows.read().unwrap().clone();
     Status {
         platform: std::env::consts::OS,
         version: env!("CARGO_PKG_VERSION"),
-        on: flows.is_some(),
+        on,
         busy: state.busy.load(Ordering::Relaxed),
         elevated: sys::is_elevated(),
         can_elevate: sys::can_elevate(),
         error: state.error.lock().unwrap().clone(),
-        ipv6: flows.is_some() && settings.capture_ipv6,
+        ipv6: on && settings.capture_ipv6,
         rx_rate: links.iter().map(|l| l.rx_rate).sum(),
         tx_rate: links.iter().map(|l| l.tx_rate).sum(),
         connections: flows.map_or(0, |f| f.len()),
@@ -206,6 +288,7 @@ pub fn build(state: &AppState) -> Status {
             start_on_login: state.start_on_login.load(Ordering::Relaxed),
             check_updates: settings.check_updates,
             hide_unavailable: settings.hide_unavailable,
+            vpn_mode: settings.vpn_mode,
         },
     }
 }
@@ -300,6 +383,214 @@ fn build_link_names(state: &AppState) -> HashMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::links::{Egress, HealthState};
+
+    fn tunnel() -> Egress {
+        Egress::Tunnel {
+            if_index: 42,
+            ipv4: std::net::Ipv4Addr::new(10, 9, 0, 2),
+        }
+    }
+
+    fn expect(state: &'static str, file: Option<&str>, reason: Option<&str>) -> VpnStatus {
+        VpnStatus {
+            state,
+            file: file.map(str::to_owned),
+            reason: reason.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn vpn_status_covers_every_state() {
+        assert_eq!(
+            vpn_status(
+                false,
+                false,
+                true,
+                Egress::Direct,
+                HealthState::Unknown,
+                None,
+                None
+            ),
+            expect("none", None, None)
+        );
+        assert_eq!(
+            vpn_status(
+                false,
+                false,
+                true,
+                Egress::Direct,
+                HealthState::Unknown,
+                Some("home.conf"),
+                None
+            ),
+            expect("ready", Some("home.conf"), None)
+        );
+        assert_eq!(
+            vpn_status(
+                true,
+                true,
+                true,
+                tunnel(),
+                HealthState::Unknown,
+                Some("home.conf"),
+                None
+            ),
+            expect("connecting", Some("home.conf"), None)
+        );
+        assert_eq!(
+            vpn_status(
+                true,
+                true,
+                true,
+                tunnel(),
+                HealthState::Up,
+                Some("home.conf"),
+                None
+            ),
+            expect("connected", Some("home.conf"), None)
+        );
+        assert_eq!(
+            vpn_status(
+                true,
+                true,
+                true,
+                tunnel(),
+                HealthState::Down,
+                Some("home.conf"),
+                None
+            ),
+            expect(
+                "failed",
+                Some("home.conf"),
+                Some("The VPN server isn't answering")
+            )
+        );
+        assert_eq!(
+            vpn_status(
+                true,
+                true,
+                true,
+                Egress::Blocked,
+                HealthState::Unknown,
+                Some("home.conf"),
+                None
+            ),
+            expect(
+                "failed",
+                Some("home.conf"),
+                Some("Turn MultiPath off and on to connect this VPN")
+            )
+        );
+        assert_eq!(
+            vpn_status(
+                true,
+                true,
+                true,
+                Egress::Blocked,
+                HealthState::Unknown,
+                Some("home.conf"),
+                Some("Config error: missing Endpoint")
+            ),
+            expect(
+                "failed",
+                Some("home.conf"),
+                Some("Config error: missing Endpoint")
+            )
+        );
+        assert_eq!(
+            vpn_status(
+                true,
+                true,
+                true,
+                Egress::Blocked,
+                HealthState::Unknown,
+                None,
+                None
+            ),
+            expect("blocked", None, None)
+        );
+        assert_eq!(
+            vpn_status(
+                true,
+                true,
+                true,
+                Egress::Direct,
+                HealthState::Unknown,
+                None,
+                None
+            ),
+            expect("direct", None, None)
+        );
+    }
+
+    #[test]
+    fn vpn_status_never_fails_a_missing_network() {
+        assert_eq!(
+            vpn_status(
+                true,
+                true,
+                false,
+                tunnel(),
+                HealthState::Down,
+                Some("home.conf"),
+                Some("Config error")
+            ),
+            expect("ready", Some("home.conf"), None)
+        );
+        assert_eq!(
+            vpn_status(
+                true,
+                true,
+                false,
+                Egress::Blocked,
+                HealthState::Unknown,
+                None,
+                None
+            ),
+            expect("none", None, None)
+        );
+    }
+
+    #[test]
+    fn vpn_status_is_ready_when_off_or_without_vpn_mode() {
+        assert_eq!(
+            vpn_status(
+                false,
+                true,
+                true,
+                Egress::Blocked,
+                HealthState::Unknown,
+                Some("a.conf"),
+                None
+            ),
+            expect("ready", Some("a.conf"), None)
+        );
+        assert_eq!(
+            vpn_status(
+                true,
+                false,
+                true,
+                Egress::Direct,
+                HealthState::Unknown,
+                Some("a.conf"),
+                None
+            ),
+            expect("ready", Some("a.conf"), None)
+        );
+        assert_eq!(
+            vpn_status(
+                true,
+                false,
+                true,
+                Egress::Direct,
+                HealthState::Unknown,
+                None,
+                None
+            ),
+            expect("none", None, None)
+        );
+    }
 
     #[test]
     fn percents_add_up_to_100() {
