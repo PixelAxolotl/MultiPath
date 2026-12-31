@@ -117,6 +117,16 @@ impl Engine {
         #[cfg(target_os = "macos")]
         let (device, tunnel) = privileged::open(config.dns).await?;
 
+        #[cfg(windows)]
+        if let Some(vpn) = &vpn {
+            let if_index = device.tun_index().map_err(io::Error::other)? as u32;
+            vpn.permit_dns(if_index).map_err(|err| {
+                io::Error::other(format!(
+                    "could not allow DNS through the MultiPath adapter: {err}"
+                ))
+            })?;
+        }
+
         // Sites with both families are reached over IPv4, which every
         // network has, so their connections can be spread across all of them.
         // glibc already does this on Linux, and so does macOS: the adapter's
@@ -196,7 +206,7 @@ async fn start_vpn(dir: Option<PathBuf>, links: &Arc<Links>) -> io::Result<Optio
         return Ok(None);
     }
     log::info!("VPN mode on: {} config(s)", configs.len());
-    Ok(Some(vpn::start(configs, links).await))
+    Ok(Some(vpn::start(configs, links).await?))
 }
 
 /// Creates the adapter, points its DNS at `dns` and adds the capture routes.
