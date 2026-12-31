@@ -1,17 +1,12 @@
-import {
-  useEffect,
-  useRef,
-  useState,
-  type CSSProperties,
-  type KeyboardEvent,
-  type ReactNode,
-} from "react";
+import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import { ChevronRight } from "lucide-react";
-import { errorText, setLinkWeight, setOption } from "../api/commands";
+import { attachVpn, detachVpn, errorText, setLinkWeight, setOption } from "../api/commands";
 import type { OptionChange, Status } from "../api/types";
 import { hidePopup } from "../api/window";
 import { SubHeader } from "../components/Header";
+import { Section } from "../components/Section";
 import { Toggle } from "../components/Toggle";
+import { VpnPanel } from "../components/VpnPanel";
 import { UpdatePanel } from "../components/UpdatePanel";
 import { networkColors } from "../lib/format";
 import { startAtLoginLabel } from "../lib/summary";
@@ -35,6 +30,13 @@ export function Settings({ status, onStatus, onBack, update }: Props) {
   const change = (option: OptionChange) => {
     setError(null);
     setOption(option)
+      .then(onStatus)
+      .catch((e) => setError(errorText(e)));
+  };
+
+  const vpnCommand = (command: Promise<Status>) => {
+    setError(null);
+    return command
       .then(onStatus)
       .catch((e) => setError(errorText(e)));
   };
@@ -92,6 +94,20 @@ export function Settings({ status, onStatus, onBack, update }: Props) {
           </>
         )}
 
+        {status.platform === "windows" && (
+          <>
+            <div className="divider" />
+            <VpnPanel
+              links={status.links}
+              colors={colors}
+              mode={settings.vpnMode}
+              onModeChange={(vpnMode) => vpnCommand(setOption({ vpnMode }))}
+              onAttach={(id) => vpnCommand(attachVpn(id))}
+              onDetach={(id) => vpnCommand(detachVpn(id))}
+            />
+          </>
+        )}
+
         <div className="divider" />
         <Section title="App">
           <SwitchRow
@@ -121,15 +137,6 @@ export function Settings({ status, onStatus, onBack, update }: Props) {
         <div className="bottom-spacer" />
       </div>
     </>
-  );
-}
-
-function Section({ title, children }: { title: string; children: ReactNode }) {
-  return (
-    <section className="settings-section" aria-label={title}>
-      <span className="section-title">{title}</span>
-      <div className="settings-group">{children}</div>
-    </section>
   );
 }
 

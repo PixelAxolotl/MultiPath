@@ -67,6 +67,15 @@ button {
   font-size: 11px;
 }
 
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
 .dot {
   width: 6px;
   height: 6px;
@@ -412,6 +421,30 @@ button.chip:hover {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.network-name-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.network-name-row .network-name {
+  min-width: 0;
+}
+
+.vpn-shield {
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+.vpn-shield.ok {
+  color: var(--ok);
+}
+
+.vpn-shield.bad {
+  color: var(--warn);
 }
 
 .network-rate {
@@ -760,6 +793,71 @@ button.setting-row:hover {
 
 .text-input:focus {
   outline: none;
+}
+
+.vpn-segmented {
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: rgb(0 0 0 / 0.2);
+}
+
+.vpn-segmented button {
+  flex: 1;
+  height: 26px;
+  border-radius: var(--radius-sm);
+  color: var(--text-3);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.vpn-segmented button:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.vpn-segmented button[aria-checked="true"] {
+  background: var(--rail);
+  color: var(--text);
+}
+
+.vpn-segmented button:disabled {
+  opacity: 0.5;
+}
+
+.vpn-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.vpn-name-text {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vpn-file {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vpn-reason {
+  color: var(--warn);
+}
+
+.vpn-actions {
+  display: flex;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.icon-button:disabled {
+  opacity: 0.5;
 }
 
 .bottom-spacer {

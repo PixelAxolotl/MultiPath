@@ -30,6 +30,7 @@ const link: LinkStatus = {
   txRate: 0,
   share: 0,
   connections: 0,
+  vpn: { state: "none", file: null, reason: null },
 };
 
 describe("networkColors", () => {

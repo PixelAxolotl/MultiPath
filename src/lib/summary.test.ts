@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { LinkStatus, Status } from "../api/types";
-import { elevationNote, footerInfo, headerStatus, startAtLoginLabel } from "./summary";
+import { elevationNote, footerInfo, headerStatus, inUse, startAtLoginLabel } from "./summary";
 
 const wifi: LinkStatus = {
   id: "1",
@@ -20,6 +20,7 @@ const wifi: LinkStatus = {
   txRate: 0,
   share: 0,
   connections: 0,
+  vpn: { state: "none", file: null, reason: null },
 };
 const phone: LinkStatus = { ...wifi, id: "2", name: "Phone", kind: "phone", isDefault: false };
 const cable: LinkStatus = { ...wifi, id: "3", name: "Ethernet", kind: "ethernet", isDefault: false, present: false };
@@ -38,7 +39,7 @@ const off: Status = {
   connections: 0,
   todayBytes: 0,
   links: [wifi, phone, cable],
-  settings: { adaptive: true, sticky: false, captureIpv6: false, dns: [], startOnLogin: false, checkUpdates: false, hideUnavailable: false },
+  settings: { adaptive: true, sticky: false, captureIpv6: false, dns: [], startOnLogin: false, checkUpdates: false, hideUnavailable: false, vpnMode: "lockdown" },
 };
 const on: Status = { ...off, on: true, connections: 142, todayBytes: 3_400_000_000 };
 
@@ -51,6 +52,13 @@ describe("summary", () => {
     expect(headerStatus({ ...on, links: [wifi] }, null).text).toBe("On · using 1 network");
     expect(headerStatus(off, "on").text).toBe("Turning on…");
     expect(headerStatus({ ...on, busy: true }, null).text).toBe("Turning off…");
+  });
+
+  it("leaves blocked and failed networks out of use", () => {
+    const blocked = { ...wifi, vpn: { state: "blocked" as const, file: null, reason: null } };
+    const failed = { ...phone, vpn: { state: "failed" as const, file: "phone.conf", reason: "No answer" } };
+    expect(inUse([blocked, failed, cable]).map((l) => l.id)).toEqual([]);
+    expect(headerStatus({ ...on, links: [blocked, phone] }, null).text).toBe("On · using 1 network");
   });
 
   it("warns after an error", () => {

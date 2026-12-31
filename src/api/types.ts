@@ -2,6 +2,14 @@
 
 export type LinkKind = "wifi" | "ethernet" | "phone" | "cellular" | "other";
 export type Health = "up" | "down" | "unknown";
+export type VpnMode = "lockdown" | "relaxed";
+export type VpnState = "none" | "ready" | "connecting" | "connected" | "failed" | "blocked" | "direct";
+
+export interface VpnStatus {
+  state: VpnState;
+  file: string | null;
+  reason: string | null;
+}
 
 export interface LinkStatus {
   id: string;
@@ -23,6 +31,7 @@ export interface LinkStatus {
   /** Percent of the current traffic. */
   share: number;
   connections: number;
+  vpn: VpnStatus;
 }
 
 export interface SettingsStatus {
@@ -35,6 +44,7 @@ export interface SettingsStatus {
   checkUpdates: boolean;
   /** Leave unplugged and unconnected networks out of the list. */
   hideUnavailable: boolean;
+  vpnMode: VpnMode;
 }
 
 export type Platform = "windows" | "linux" | "macos";
@@ -81,4 +91,5 @@ export interface OptionChange {
   startOnLogin?: boolean;
   checkUpdates?: boolean;
   hideUnavailable?: boolean;
+  vpnMode?: VpnMode;
 }

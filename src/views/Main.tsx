@@ -7,8 +7,10 @@ import { Footer } from "../components/Footer";
 import { Header } from "../components/Header";
 import { NetworkRow } from "../components/NetworkRow";
 import { ShareRing } from "../components/ShareRing";
+import { VpnShield } from "../components/VpnShield";
 import { networkColors } from "../lib/format";
 import { elevationNote, footerInfo, headerStatus, inUse, type Pending } from "../lib/summary";
+import { vpnActive, vpnNotice } from "../lib/vpn";
 import type { UpdateState } from "../lib/update";
 
 interface Props {
@@ -44,7 +46,8 @@ export function Main({ status, onStatus, onSettings, onConnections, update }: Pr
 
   const header = headerStatus(status, pending);
   const busy = pending !== null || status.busy;
-  const notice = error ?? (status.error && errorText(status.error));
+  const notice = error ?? (status.error ? errorText(status.error) : vpnNotice(status));
+  const shielded = vpnActive(status);
   const colors = networkColors(status.links);
   const shown = status.settings.hideUnavailable
     ? status.links.filter((l) => l.present)
@@ -120,6 +123,7 @@ export function Main({ status, onStatus, onSettings, onConnections, update }: Pr
             link={link}
             color={colors.get(link.id) ?? "var(--text-3)"}
             live={status.on}
+            shield={shielded ? <VpnShield vpn={link.vpn} /> : undefined}
             onEnabled={(enabled) => chooseLink(link.id, enabled)}
           />
         ))}

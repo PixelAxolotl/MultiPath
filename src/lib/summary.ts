@@ -6,7 +6,9 @@ export type Pending = "on" | "off" | null;
 
 /** Networks MultiPath spreads connections over while it's on. */
 export function inUse(links: LinkStatus[]): LinkStatus[] {
-  return links.filter((l) => l.present && l.enabled);
+  return links.filter(
+    (l) => l.present && l.enabled && l.vpn.state !== "blocked" && l.vpn.state !== "failed",
+  );
 }
 
 /** The header's status line and dot color. */

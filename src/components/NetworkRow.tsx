@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import type { LinkStatus } from "../api/types";
 import { formatRate, networkMeta } from "../lib/format";
 import { NetIcon } from "./NetIcon";
@@ -8,16 +9,22 @@ interface Props {
   color: string;
   /** MultiPath is on, so show live traffic. */
   live: boolean;
+  /** Shown after the name, such as a VPN shield. */
+  shield?: ReactNode;
   onEnabled: (enabled: boolean) => void;
 }
 
-export function NetworkRow({ link, color, live, onEnabled }: Props) {
-  const showTraffic = live && link.present && link.enabled;
+export function NetworkRow({ link, color, live, shield, onEnabled }: Props) {
+  const blocked = live && link.present && (link.vpn.state === "blocked" || link.vpn.state === "failed");
+  const showTraffic = live && link.present && link.enabled && !blocked;
   let value: string;
   let detail: string;
   if (!link.present) {
     value = "—";
     detail = "Not available";
+  } else if (blocked) {
+    value = "—";
+    detail = link.vpn.state === "failed" ? "VPN not working" : "Blocked";
   } else if (showTraffic) {
     value = formatRate(link.rxRate);
     detail = `${link.share}% · ${link.connections} conn`;
@@ -34,8 +41,11 @@ export function NetworkRow({ link, color, live, onEnabled }: Props) {
       <div className="network-top">
         <NetIcon kind={link.kind} color={color} />
         <div className="network-info">
-          <span className="network-name" title={link.description}>
-            {link.name}
+          <span className="network-name-row">
+            <span className="network-name" title={link.description}>
+              {link.name}
+            </span>
+            {shield}
           </span>
           <span className="muted">{networkMeta(link)}</span>
         </div>
