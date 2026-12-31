@@ -162,7 +162,7 @@ impl Engine {
     }
 
     /// Stops capturing and removes the adapter.
-    pub async fn stop(mut self) {
+    pub async fn stop(self) {
         // Routes first, so traffic goes straight back to the real networks.
         #[cfg(not(target_os = "macos"))]
         drop(self.routes);
@@ -178,7 +178,7 @@ impl Engine {
         }
         // Wait until no flow can dial before links may send directly again.
         #[cfg(windows)]
-        if let Some(vpn) = self.vpn.take() {
+        if let Some(vpn) = self.vpn {
             vpn.stop().await;
         }
         log::info!("engine stopped");
