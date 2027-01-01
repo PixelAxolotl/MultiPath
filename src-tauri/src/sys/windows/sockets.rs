@@ -183,60 +183,55 @@ fn owner_from_rows(tcp: bool, local: SocketAddr, rows: &[Row]) -> Option<u32> {
 }
 
 /// The owning process of the app's local socket, or `None` if it is unclear.
+/// One unreadable table could hide a second owner, so that is unclear too.
 pub fn socket_owner(tcp: bool, local: SocketAddr) -> Option<u32> {
-    let mut table_rows = Vec::new();
+    let v4 = |addr: u32, local_port, pid| Row {
+        tcp,
+        local: Ipv4Addr::from(addr.to_ne_bytes()).into(),
+        port: port(local_port),
+        pid,
+    };
+    let v6 = |addr: [u8; 16], local_port, pid| Row {
+        tcp,
+        local: Ipv6Addr::from(addr).into(),
+        port: port(local_port),
+        pid,
+    };
+    let table = |af: u16| {
+        read_table(|p, s| unsafe {
+            if tcp {
+                GetExtendedTcpTable(p, s, 0, af as u32, TCP_TABLE_OWNER_PID_ALL, 0)
+            } else {
+                GetExtendedUdpTable(p, s, 0, af as u32, UDP_TABLE_OWNER_PID, 0)
+            }
+        })
+    };
+    let (buf4, buf6) = (table(AF_INET)?, table(AF_INET6)?);
+    let mut found: Vec<Row> = Vec::new();
     if tcp {
-        if let Some(buf) = read_table(|p, s| unsafe {
-            GetExtendedTcpTable(p, s, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_ALL, 0)
-        }) {
-            for r in rows::<MIB_TCPROW_OWNER_PID>(&buf) {
-                table_rows.push(Row {
-                    tcp: true,
-                    local: IpAddr::V4(Ipv4Addr::from(r.dwLocalAddr.to_ne_bytes())),
-                    port: port(r.dwLocalPort),
-                    pid: r.dwOwningPid,
-                });
-            }
-        }
-        if let Some(buf) = read_table(|p, s| unsafe {
-            GetExtendedTcpTable(p, s, 0, AF_INET6 as u32, TCP_TABLE_OWNER_PID_ALL, 0)
-        }) {
-            for r in rows::<MIB_TCP6ROW_OWNER_PID>(&buf) {
-                table_rows.push(Row {
-                    tcp: true,
-                    local: IpAddr::V6(Ipv6Addr::from(r.ucLocalAddr)),
-                    port: port(r.dwLocalPort),
-                    pid: r.dwOwningPid,
-                });
-            }
-        }
+        found.extend(
+            rows::<MIB_TCPROW_OWNER_PID>(&buf4)
+                .iter()
+                .map(|r| v4(r.dwLocalAddr, r.dwLocalPort, r.dwOwningPid)),
+        );
+        found.extend(
+            rows::<MIB_TCP6ROW_OWNER_PID>(&buf6)
+                .iter()
+                .map(|r| v6(r.ucLocalAddr, r.dwLocalPort, r.dwOwningPid)),
+        );
     } else {
-        if let Some(buf) = read_table(|p, s| unsafe {
-            GetExtendedUdpTable(p, s, 0, AF_INET as u32, UDP_TABLE_OWNER_PID, 0)
-        }) {
-            for r in rows::<MIB_UDPROW_OWNER_PID>(&buf) {
-                table_rows.push(Row {
-                    tcp: false,
-                    local: IpAddr::V4(Ipv4Addr::from(r.dwLocalAddr.to_ne_bytes())),
-                    port: port(r.dwLocalPort),
-                    pid: r.dwOwningPid,
-                });
-            }
-        }
-        if let Some(buf) = read_table(|p, s| unsafe {
-            GetExtendedUdpTable(p, s, 0, AF_INET6 as u32, UDP_TABLE_OWNER_PID, 0)
-        }) {
-            for r in rows::<MIB_UDP6ROW_OWNER_PID>(&buf) {
-                table_rows.push(Row {
-                    tcp: false,
-                    local: IpAddr::V6(Ipv6Addr::from(r.ucLocalAddr)),
-                    port: port(r.dwLocalPort),
-                    pid: r.dwOwningPid,
-                });
-            }
-        }
+        found.extend(
+            rows::<MIB_UDPROW_OWNER_PID>(&buf4)
+                .iter()
+                .map(|r| v4(r.dwLocalAddr, r.dwLocalPort, r.dwOwningPid)),
+        );
+        found.extend(
+            rows::<MIB_UDP6ROW_OWNER_PID>(&buf6)
+                .iter()
+                .map(|r| v6(r.ucLocalAddr, r.dwLocalPort, r.dwOwningPid)),
+        );
     }
-    owner_from_rows(tcp, local, &table_rows)
+    owner_from_rows(tcp, local, &found)
 }
 
 /// The executable name of a process, such as `chrome.exe`.

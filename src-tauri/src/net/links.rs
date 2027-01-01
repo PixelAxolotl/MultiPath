@@ -179,11 +179,10 @@ impl Link {
         self.direct_epoch.load(Ordering::Acquire)
     }
 
-    /// The direct epoch and the real card, read together.
+    /// The direct epoch and the real card. Both change under the info lock.
     pub fn direct_snapshot(&self) -> (u64, LinkInfo) {
-        let info = self.info.read().unwrap().clone();
-        let epoch = self.direct_epoch.load(Ordering::Acquire);
-        (epoch, info)
+        let info = self.info.read().unwrap();
+        (self.direct_epoch(), info.clone())
     }
 
     pub fn direct_usable(&self) -> bool {
@@ -1048,6 +1047,35 @@ mod tests {
         links.list.write().unwrap().update(vec![]);
         assert!(existing.direct_epoch() > epoch);
         assert!(!existing.direct_usable());
+    }
+
+    #[test]
+    fn a_direct_snapshot_never_mixes_two_addresses() {
+        let link = Arc::new(Link::new("wifi".into(), test_info()));
+        let links = Links::from_list(vec![link.clone()]);
+        let done = Arc::new(AtomicBool::new(false));
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let (link, done) = (link.clone(), done.clone());
+                std::thread::spawn(move || {
+                    let mut mixed = 0;
+                    while !done.load(Ordering::Relaxed) {
+                        let (epoch, info) = link.direct_snapshot();
+                        let last = u64::from(info.ipv4.unwrap().octets()[3]);
+                        mixed += u32::from(last != 2 + epoch % 2);
+                    }
+                    mixed
+                })
+            })
+            .collect();
+        for n in 1..=100_000u64 {
+            let mut fresh = test_info();
+            fresh.ipv4 = Some(Ipv4Addr::new(192, 168, 1, 2 + (n % 2) as u8));
+            links.refresh_with(vec![("wifi".into(), fresh)]);
+        }
+        done.store(true, Ordering::Relaxed);
+        let mixed: u32 = readers.into_iter().map(|r| r.join().unwrap()).sum();
+        assert_eq!(mixed, 0);
     }
 
     #[test]
