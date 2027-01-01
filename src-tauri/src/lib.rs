@@ -16,6 +16,10 @@ pub fn run() {
     if has_arg(headless::HEADLESS_ARG) {
         std::process::exit(headless::run());
     }
+    // Release builds have no console to show it in.
+    if cfg!(debug_assertions) {
+        headless::log_to_stderr();
+    }
     #[cfg(target_os = "macos")]
     if has_arg(engine::HELPER_ARG) {
         let args: Vec<String> = std::env::args().collect();

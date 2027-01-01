@@ -31,8 +31,7 @@ const MISSING_RIGHTS: &str = "MultiPath needs administrator rights: run it with 
 
 /// Runs until asked to stop, and returns the exit code.
 pub fn run() -> i32 {
-    log::set_logger(&StderrLog).ok();
-    log::set_max_level(log::LevelFilter::Info);
+    log_to_stderr();
     let Some(config_dir) = config_dir() else {
         eprintln!("no config folder: pass {CONFIG_ARG} <folder>");
         return 2;
@@ -134,6 +133,11 @@ async fn shutdown_requested() {
         }
     }
     let _ = tokio::signal::ctrl_c().await;
+}
+
+pub fn log_to_stderr() {
+    log::set_logger(&StderrLog).ok();
+    log::set_max_level(log::LevelFilter::Info);
 }
 
 /// Engine and health messages go to stderr, keeping stdout for the status.
