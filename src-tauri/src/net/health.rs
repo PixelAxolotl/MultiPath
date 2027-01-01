@@ -35,6 +35,13 @@ pub async fn probe(link: &Link) -> Option<u32> {
     }
 }
 
+/// Round-trip time of a TCP handshake straight out of the real card, for
+/// links whose VPN path is blocked or tunneled.
+async fn probe_direct(link: &Link) -> Option<u32> {
+    let info = link.info();
+    reach(&info, TARGETS_V4).await
+}
+
 /// Whether IPv6 works through `link`, probed on its own because it can
 /// fail while IPv4 is fine. `None` for an IPv6-only link, which `probe`
 /// already answers for.
@@ -79,6 +86,34 @@ where
     }
 }
 
+/// Probes the real card and records the result in direct health only.
+async fn check_direct<F, Fut>(link: Arc<Link>, epoch: u64, probe: Arc<F>)
+where
+    F: Fn(Arc<Link>) -> Fut,
+    Fut: Future<Output = Option<u32>>,
+{
+    let rtt = probe.as_ref()(link.clone()).await;
+    if link.direct_epoch() != epoch {
+        return;
+    }
+    match rtt {
+        Some(_) => link.record_direct_success(),
+        None => {
+            link.record_direct_failure();
+            if link.direct_usable() {
+                let retry = probe.as_ref()(link.clone()).await;
+                if link.direct_epoch() != epoch {
+                    return;
+                }
+                match retry {
+                    Some(_) => link.record_direct_success(),
+                    None => link.record_direct_failure(),
+                }
+            }
+        }
+    }
+}
+
 async fn reach(info: &LinkInfo, targets: [&str; 2]) -> Option<u32> {
     for target in targets {
         let dest: SocketAddr = target.parse().expect("valid probe target");
@@ -98,24 +133,41 @@ struct Tracked {
     inflight: HashMap<u64, AbortHandle>,
     /// Health was reset while the current epoch's probe was in flight.
     reprobe: bool,
+    direct_epoch: u64,
+    direct_next_due: TokioInstant,
+    direct_inflight: HashMap<u64, AbortHandle>,
 }
 
 /// Probes every present link on its own schedule, and at once when its path
 /// changes, until `stop` turns true.
 pub async fn run(links: Arc<Links>, stop: watch::Receiver<bool>) {
-    run_with(links, stop, |link| async move { probe(&link).await }).await;
+    run_with(
+        links,
+        stop,
+        |link| async move { probe(&link).await },
+        |link| async move { probe_direct(&link).await },
+    )
+    .await;
 }
 
-async fn run_with<F, Fut>(links: Arc<Links>, mut stop: watch::Receiver<bool>, probe: F)
-where
+async fn run_with<F, Fut, D, FutD>(
+    links: Arc<Links>,
+    mut stop: watch::Receiver<bool>,
+    probe: F,
+    direct_probe: D,
+) where
     F: Fn(Arc<Link>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Option<u32>> + Send + 'static,
+    D: Fn(Arc<Link>) -> FutD + Send + Sync + 'static,
+    FutD: Future<Output = Option<u32>> + Send + 'static,
 {
     if *stop.borrow() {
         return;
     }
     let probe = Arc::new(probe);
+    let direct_probe = Arc::new(direct_probe);
     let mut probes = JoinSet::new();
+    let mut direct_probes = JoinSet::new();
     let mut tracked: HashMap<String, Tracked> = HashMap::new();
 
     loop {
@@ -128,10 +180,14 @@ where
             for (_, handle) in t.inflight.drain() {
                 handle.abort();
             }
+            for (_, handle) in t.direct_inflight.drain() {
+                handle.abort();
+            }
             false
         });
         for link in present {
             let epoch = link.epoch();
+            let direct_epoch = link.direct_epoch();
             let health = link.health.lock().unwrap().state;
             let tracked_link = tracked.entry(link.id.clone()).or_insert_with(|| Tracked {
                 epoch,
@@ -139,6 +195,9 @@ where
                 next_due: now,
                 inflight: HashMap::new(),
                 reprobe: false,
+                direct_epoch,
+                direct_next_due: now,
+                direct_inflight: HashMap::new(),
                 link: link.clone(),
             });
             tracked_link.link = link;
@@ -157,6 +216,10 @@ where
                 }
             }
             tracked_link.health = health;
+            if tracked_link.direct_epoch != direct_epoch {
+                tracked_link.direct_epoch = direct_epoch;
+                tracked_link.direct_next_due = now;
+            }
         }
 
         for t in tracked.values_mut() {
@@ -181,10 +244,44 @@ where
             t.inflight.insert(epoch, handle);
         }
 
+        let direct_needed = links.dns_needs_tunnel() && links.bypass_listed();
+        for t in tracked.values_mut() {
+            if !direct_needed || t.link.egress() == Egress::Direct {
+                t.direct_next_due = now;
+                continue;
+            }
+            if t.direct_next_due > now {
+                continue;
+            }
+            if t.link.info().ipv4.is_none() {
+                t.direct_next_due = now + PROBE_INTERVAL;
+                continue;
+            }
+            if t.direct_inflight.contains_key(&t.direct_epoch) {
+                continue;
+            }
+            let link = t.link.clone();
+            let id = link.id.clone();
+            let epoch = t.direct_epoch;
+            let probe = direct_probe.clone();
+            let handle = direct_probes.spawn(async move {
+                check_direct(link, epoch, probe).await;
+                (id, epoch)
+            });
+            t.direct_inflight.insert(epoch, handle);
+        }
+
         let mut wake = now + WATCH_INTERVAL;
         for t in tracked.values() {
             if !t.inflight.contains_key(&t.epoch) && t.next_due < wake {
                 wake = t.next_due;
+            }
+            if direct_needed
+                && t.link.egress() != Egress::Direct
+                && !t.direct_inflight.contains_key(&t.direct_epoch)
+                && t.direct_next_due < wake
+            {
+                wake = t.direct_next_due;
             }
         }
 
@@ -225,6 +322,35 @@ where
                     }
                 }
             }
+            done = direct_probes.join_next(), if !direct_probes.is_empty() => {
+                let Some(result) = done else { continue };
+                match result {
+                    Ok((id, epoch)) => {
+                        if let Some(t) = tracked.get_mut(&id) {
+                            t.direct_inflight.remove(&epoch);
+                            if t.direct_epoch == epoch {
+                                t.direct_next_due = TokioInstant::now() + PROBE_INTERVAL;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let owner = tracked.iter().find_map(|(id, t)| {
+                            t.direct_inflight
+                                .iter()
+                                .find(|(_, handle)| handle.id() == err.id())
+                                .map(|(epoch, _)| (id.clone(), *epoch))
+                        });
+                        if let Some((id, epoch)) = owner {
+                            if let Some(t) = tracked.get_mut(&id) {
+                                t.direct_inflight.remove(&epoch);
+                                if t.direct_epoch == epoch {
+                                    t.direct_next_due = TokioInstant::now() + PROBE_INTERVAL;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             _ = tokio::time::sleep_until(wake) => {}
         }
     }
@@ -242,7 +368,9 @@ fn finish(t: &mut Tracked) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::links::{Egress, HealthState};
+    use crate::net::balancer::Policy;
+    use crate::net::links::{Egress, EgressPolicy, HealthState};
+    use crate::net::router::Router;
     use std::collections::{HashMap, VecDeque};
     use std::future::Future;
     use std::net::Ipv4Addr;
@@ -350,7 +478,12 @@ mod tests {
 
     fn start(links: &Arc<Links>, fake: &Fake) -> (watch::Sender<bool>, JoinHandle<()>) {
         let (tx, rx) = watch::channel(false);
-        let handle = tokio::spawn(run_with(links.clone(), rx, fake.runnable()));
+        let handle = tokio::spawn(run_with(
+            links.clone(),
+            rx,
+            fake.runnable(),
+            |_link: Arc<Link>| async { None::<u32> },
+        ));
         (tx, handle)
     }
 
@@ -609,13 +742,184 @@ mod tests {
             .unwrap();
 
         let (tx, rx) = watch::channel(false);
-        let handle = tokio::spawn(run_with(links.clone(), rx, fake.runnable()));
+        let handle = tokio::spawn(run_with(
+            links.clone(),
+            rx,
+            fake.runnable(),
+            |_link: Arc<Link>| async { None::<u32> },
+        ));
         settle().await;
         drop(tx);
         tokio::time::timeout(Duration::from_millis(100), handle)
             .await
             .expect("a dropped sender did not end the loop")
             .unwrap();
+    }
+
+    fn tunnel_egress() -> Egress {
+        Egress::Tunnel {
+            if_index: 42,
+            ipv4: Ipv4Addr::new(10, 9, 0, 2),
+        }
+    }
+
+    fn vpn_with_bypass(links: &Arc<Links>, bypass: &[&str]) -> Router {
+        links.set_egress_policy(EgressPolicy {
+            default: Egress::Blocked,
+            dns_needs_tunnel: true,
+        });
+        Router::new(
+            links.clone(),
+            Policy {
+                bypass: bypass.iter().map(|s| (*s).to_owned()).collect(),
+                ..Policy::default()
+            },
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_flows_avoid_a_dead_network() {
+        let a = test_link("A");
+        let links = Arc::new(Links::from_list(vec![a.clone()]));
+        let _router = vpn_with_bypass(&links, &["Discord.exe"]);
+        a.set_egress(tunnel_egress());
+
+        let normal = Fake::default();
+        normal.always("A", Duration::ZERO, Some(20));
+        let direct = Fake::default();
+        direct.always("A", Duration::ZERO, None);
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(run_with(
+            links.clone(),
+            rx,
+            normal.runnable(),
+            direct.runnable(),
+        ));
+        settle().await;
+
+        assert_eq!(direct.calls_for("A").len(), 2, "first probe and its retry");
+        assert!(!a.direct_usable(), "a dead direct path stayed usable");
+        assert_eq!(a.health.lock().unwrap().state, HealthState::Up);
+        stop(tx, handle).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_probe_does_not_change_the_normal_path() {
+        let a = test_link("A");
+        let links = Arc::new(Links::from_list(vec![a.clone()]));
+        let _router = vpn_with_bypass(&links, &["Discord.exe"]);
+        a.set_egress(tunnel_egress());
+
+        let normal = Fake::default();
+        normal.always("A", Duration::ZERO, Some(20));
+        let direct = Fake::default();
+        direct.always("A", Duration::ZERO, None);
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(run_with(
+            links.clone(),
+            rx,
+            normal.runnable(),
+            direct.runnable(),
+        ));
+        settle().await;
+
+        assert_eq!(direct.calls_for("A").len(), 2);
+        assert!(!a.direct_usable());
+        {
+            let health = a.health.lock().unwrap();
+            assert_eq!(health.state, HealthState::Up);
+            assert_eq!(health.latency_ms, Some(20));
+            assert!(!health.ipv6_ok);
+        }
+        assert!(a.usable());
+        stop(tx, handle).await;
+    }
+
+    async fn direct_calls_when(links: Arc<Links>, bypass: bool, vpn: bool) -> usize {
+        if vpn {
+            links.set_egress_policy(EgressPolicy {
+                default: Egress::Blocked,
+                dns_needs_tunnel: true,
+            });
+        }
+        let policy = if bypass {
+            Policy {
+                bypass: vec!["Discord.exe".into()],
+                ..Policy::default()
+            }
+        } else {
+            Policy::default()
+        };
+        let _router = Router::new(links.clone(), policy);
+        let link = links.all()[0].clone();
+        link.set_egress(tunnel_egress());
+        let normal = Fake::default();
+        normal.always(&link.id, Duration::ZERO, Some(20));
+        let direct = Fake::default();
+        direct.always(&link.id, Duration::ZERO, None);
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(run_with(
+            links.clone(),
+            rx,
+            normal.runnable(),
+            direct.runnable(),
+        ));
+        settle().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let calls = direct.calls_for(&link.id).len();
+        stop(tx, handle).await;
+        calls
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_probe_needs_vpn_mode_and_a_list() {
+        let off = Arc::new(Links::from_list(vec![test_link("A")]));
+        assert_eq!(direct_calls_when(off, true, false).await, 0);
+        let empty = Arc::new(Links::from_list(vec![test_link("B")]));
+        assert_eq!(direct_calls_when(empty, false, true).await, 0);
+        let listed = Arc::new(Links::from_list(vec![test_link("C")]));
+        assert!(direct_calls_when(listed, true, true).await > 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_link_already_direct_skips_the_second_probe() {
+        let a = test_link("A");
+        let links = Arc::new(Links::from_list(vec![a.clone()]));
+        let _router = Router::new(
+            links.clone(),
+            Policy {
+                bypass: vec!["Discord.exe".into()],
+                ..Policy::default()
+            },
+        );
+        links.set_egress_policy(EgressPolicy {
+            default: Egress::Direct,
+            dns_needs_tunnel: true,
+        });
+        assert_eq!(a.egress(), Egress::Direct);
+        let normal = Fake::default();
+        normal.always("A", Duration::ZERO, Some(15));
+        let direct = Fake::default();
+        direct.always("A", Duration::ZERO, None);
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(run_with(
+            links.clone(),
+            rx,
+            normal.runnable(),
+            direct.runnable(),
+        ));
+        settle().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            direct.calls_for("A").is_empty(),
+            "direct path was probed twice"
+        );
+        assert_eq!(a.health.lock().unwrap().state, HealthState::Up);
+        assert!(a.direct_usable(), "a Direct link ignored its normal health");
+        a.record_failure();
+        a.record_failure();
+        assert!(!a.direct_usable());
+        stop(tx, handle).await;
     }
 
     /// Probes every network on this machine through a pinned socket. Run

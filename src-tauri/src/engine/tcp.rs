@@ -27,9 +27,10 @@ const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
 pub async fn handle(mut inbound: IpStackTcpStream, router: Arc<Router>, flow: Arc<Flow>) {
     let dst = flow.dst;
+    let via = super::flow_via(&router, &flow).await;
     // No network can carry it (IPv6 switched off, or on no network): close it
     // at once instead of first waiting for the site name.
-    if router.choose_dest(dst, None, &[]).is_none() {
+    if router.choose_dest(dst, None, &[], via).is_none() {
         return;
     }
     let first = if SNIFF_PORTS.contains(&dst.port()) {
@@ -46,7 +47,7 @@ pub async fn handle(mut inbound: IpStackTcpStream, router: Arc<Router>, flow: Ar
         .get()
         .map(|h| sniff::site_key(h).to_owned())
         .unwrap_or_else(|| dst.ip().to_string());
-    let (lease, outbound) = match router.connect_tcp(dst, Some(&key)).await {
+    let (lease, outbound) = match router.connect_tcp(dst, Some(&key), via).await {
         Ok(connected) => connected,
         Err(err) => {
             log::debug!("tcp {dst} ({key}): {err}");

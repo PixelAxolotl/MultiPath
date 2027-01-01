@@ -4,7 +4,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use tokio::net::{TcpStream, UdpSocket};
@@ -26,16 +26,24 @@ pub enum Proto {
     Udp,
 }
 
+/// Whether a flow goes through the VPN or straight out of the real network.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Via {
+    Vpn,
+    Direct,
+}
+
 /// A flow counted against its link for as long as this is alive.
 pub struct Lease {
     pub link: Arc<Link>,
     proto: Proto,
     epoch: u64,
+    via: Via,
     meter: Arc<Meter>,
 }
 
 impl Lease {
-    fn new(link: Arc<Link>, proto: Proto, epoch: u64) -> Lease {
+    pub(crate) fn new(link: Arc<Link>, proto: Proto, epoch: u64, via: Via) -> Lease {
         counter(&link, proto).fetch_add(1, Ordering::Relaxed);
         link.stats.opened.fetch_add(1, Ordering::Relaxed);
         let meter = link.meter();
@@ -43,12 +51,17 @@ impl Lease {
             link,
             proto,
             epoch,
+            via,
             meter,
         }
     }
 
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    pub fn via(&self) -> Via {
+        self.via
     }
 
     pub fn count_rx(&self, n: u64) {
@@ -78,14 +91,17 @@ pub struct Router {
     links: Arc<Links>,
     policy: RwLock<Policy>,
     sticky: Sticky,
+    direct_sticky: Sticky,
 }
 
 impl Router {
     pub fn new(links: Arc<Links>, policy: Policy) -> Router {
+        links.set_bypass_listed(!policy.bypass.is_empty());
         Router {
             links,
             policy: RwLock::new(policy),
             sticky: Sticky::default(),
+            direct_sticky: Sticky::default(),
         }
     }
 
@@ -93,13 +109,49 @@ impl Router {
         let was_sticky = self.policy.read().unwrap().sticky;
         if was_sticky && !policy.sticky {
             self.sticky.clear();
+            self.direct_sticky.clear();
         }
+        self.links.set_bypass_listed(!policy.bypass.is_empty());
         *self.policy.write().unwrap() = policy;
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn enabled(&self, link_id: &str) -> bool {
         self.policy.read().unwrap().link(link_id).enabled
+    }
+
+    fn bypass_ready(&self, dest: SocketAddr) -> bool {
+        dest.is_ipv4()
+            && dest.port() != DNS_PORT
+            && self.links.dns_needs_tunnel()
+            && !self.policy.read().unwrap().bypass.is_empty()
+    }
+
+    pub fn needs_app_lookup(&self, dest: SocketAddr) -> bool {
+        self.bypass_ready(dest)
+    }
+
+    pub fn via_for(&self, dest: SocketAddr, app: impl FnOnce() -> Option<String>) -> Via {
+        if !self.bypass_ready(dest) {
+            return Via::Vpn;
+        }
+        let Some(name) = app() else {
+            return Via::Vpn;
+        };
+        if is_refused(&name) {
+            return Via::Vpn;
+        }
+        let listed = self
+            .policy
+            .read()
+            .unwrap()
+            .bypass
+            .iter()
+            .any(|entry| entry.eq_ignore_ascii_case(&name));
+        if listed {
+            Via::Direct
+        } else {
+            Via::Vpn
+        }
     }
 
     /// The best link for a flow to `dest`, skipping `exclude`. DNS may only
@@ -109,9 +161,13 @@ impl Router {
         dest: SocketAddr,
         sticky_key: Option<&str>,
         exclude: &[&str],
+        via: Via,
     ) -> Option<Arc<Link>> {
+        if via == Via::Direct && (dest.is_ipv6() || dest.port() == DNS_PORT) {
+            return None;
+        }
         let tunnel_only = dest.port() == DNS_PORT && self.links.dns_needs_tunnel();
-        self.choose_from(dest.is_ipv6(), sticky_key, exclude, tunnel_only)
+        self.choose_from(dest.is_ipv6(), sticky_key, exclude, tunnel_only, via)
     }
 
     /// The best link for a new flow, skipping `exclude`. Sticky keys pin a
@@ -122,7 +178,7 @@ impl Router {
         sticky_key: Option<&str>,
         exclude: &[&str],
     ) -> Option<Arc<Link>> {
-        self.choose_from(v6, sticky_key, exclude, false)
+        self.choose_from(v6, sticky_key, exclude, false, Via::Vpn)
     }
 
     fn choose_from(
@@ -131,9 +187,11 @@ impl Router {
         sticky_key: Option<&str>,
         exclude: &[&str],
         tunnel_only: bool,
+        via: Via,
     ) -> Option<Arc<Link>> {
+        let direct = via == Via::Direct;
         let policy = self.policy.read().unwrap();
-        if v6 && policy.block_ipv6 {
+        if v6 && (direct || policy.block_ipv6) {
             return None;
         }
         let eligible: Vec<(Arc<Link>, u32)> = self
@@ -141,11 +199,19 @@ impl Router {
             .all()
             .into_iter()
             .filter(|l| !exclude.contains(&l.id.as_str()))
-            .filter(|l| l.usable())
+            .filter(|l| {
+                if direct {
+                    l.direct_usable()
+                } else {
+                    l.usable()
+                }
+            })
             .filter(|l| !tunnel_only || matches!(l.egress(), Egress::Tunnel { .. }))
             .filter(|l| {
                 if v6 {
                     l.carries_ipv6()
+                } else if direct {
+                    true
                 } else {
                     l.egress_info().ipv4.is_some()
                 }
@@ -156,9 +222,14 @@ impl Router {
             })
             .collect();
 
+        let sticky = if direct {
+            &self.direct_sticky
+        } else {
+            &self.sticky
+        };
         let key = sticky_key.filter(|_| policy.sticky);
         if let Some(key) = key {
-            if let Some(id) = self.sticky.get(key) {
+            if let Some(id) = sticky.get(key) {
                 if let Some((link, _)) = eligible.iter().find(|(l, _)| l.id == id) {
                     return Some(link.clone());
                 }
@@ -177,7 +248,7 @@ impl Router {
         let id = balancer::pick(&candidates, policy.adaptive)?;
         let link = eligible.iter().find(|(l, _)| l.id == id)?.0.clone();
         if let Some(key) = key {
-            self.sticky.set(key, &link.id);
+            sticky.set(key, &link.id);
         }
         Some(link)
     }
@@ -186,18 +257,22 @@ impl Router {
         &self,
         dest: SocketAddr,
         sticky_key: Option<&str>,
+        via: Via,
     ) -> io::Result<(Lease, TcpStream)> {
         let mut failed: Vec<String> = Vec::new();
         let mut last_err = no_link();
         for _ in 0..ATTEMPTS {
             let exclude: Vec<&str> = failed.iter().map(String::as_str).collect();
-            let Some(link) = self.choose_dest(dest, sticky_key, &exclude) else {
+            let Some(link) = self.choose_dest(dest, sticky_key, &exclude, via) else {
                 break;
             };
-            let (epoch, info) = link.egress_snapshot();
-            let lease = Lease::new(link.clone(), Proto::Tcp, epoch);
+            let (epoch, info) = match via {
+                Via::Vpn => link.egress_snapshot(),
+                Via::Direct => link.direct_snapshot(),
+            };
+            let lease = Lease::new(link.clone(), Proto::Tcp, epoch, via);
             match dial::tcp(&info, dest, CONNECT_TIMEOUT).await {
-                Ok(stream) => match opened_on_path(&link, epoch, lease, stream) {
+                Ok(stream) => match opened_on_path(&link, via, epoch, lease, stream) {
                     Ok(connected) => return Ok(connected),
                     Err(err) => {
                         log::debug!("{dest} via {}: {err}", link.id);
@@ -219,20 +294,24 @@ impl Router {
         &self,
         dest: SocketAddr,
         sticky_key: Option<&str>,
+        via: Via,
     ) -> io::Result<(Lease, UdpSocket)> {
         let v6 = dest.is_ipv6();
         let mut failed: Vec<String> = Vec::new();
         let mut last_err = no_link();
         for _ in 0..ATTEMPTS {
             let exclude: Vec<&str> = failed.iter().map(String::as_str).collect();
-            let Some(link) = self.choose_dest(dest, sticky_key, &exclude) else {
+            let Some(link) = self.choose_dest(dest, sticky_key, &exclude, via) else {
                 break;
             };
-            let (epoch, info) = link.egress_snapshot();
+            let (epoch, info) = match via {
+                Via::Vpn => link.egress_snapshot(),
+                Via::Direct => link.direct_snapshot(),
+            };
             match dial::udp(&info, v6) {
                 Ok(socket) => {
-                    let lease = Lease::new(link.clone(), Proto::Udp, epoch);
-                    match opened_on_path(&link, epoch, lease, socket) {
+                    let lease = Lease::new(link.clone(), Proto::Udp, epoch, via);
+                    match opened_on_path(&link, via, epoch, lease, socket) {
                         Ok(bound) => return Ok(bound),
                         Err(err) => {
                             log::debug!("udp {dest} via {}: {err}", link.id);
@@ -251,14 +330,41 @@ impl Router {
     }
 }
 
-fn opened_on_path<T>(link: &Link, epoch: u64, lease: Lease, socket: T) -> io::Result<(Lease, T)> {
-    if link.epoch() != epoch {
+fn opened_on_path<T>(
+    link: &Link,
+    via: Via,
+    epoch: u64,
+    lease: Lease,
+    socket: T,
+) -> io::Result<(Lease, T)> {
+    let current = match via {
+        Via::Vpn => link.epoch(),
+        Via::Direct => link.direct_epoch(),
+    };
+    if current != epoch {
         return Err(io::Error::new(
             io::ErrorKind::ConnectionAborted,
             "the network's path changed while connecting",
         ));
     }
     Ok((lease, socket))
+}
+
+fn own_program_name() -> Option<&'static str> {
+    static OWN: OnceLock<Option<String>> = OnceLock::new();
+    OWN.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|path| path.file_name()?.to_str().map(str::to_owned))
+    })
+    .as_deref()
+}
+
+fn is_refused(name: &str) -> bool {
+    name.eq_ignore_ascii_case("svchost.exe")
+        || name.eq_ignore_ascii_case("System")
+        || name.eq_ignore_ascii_case("MultiPath.exe")
+        || own_program_name().is_some_and(|own| name.eq_ignore_ascii_case(own))
 }
 
 fn no_link() -> io::Error {
@@ -270,6 +376,7 @@ mod tests {
     use super::*;
     use crate::net::balancer::LinkPolicy;
     use crate::net::links::{Egress, EgressPolicy, LinkInfo};
+    use std::cell::Cell;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     fn link(id: &str, v4: bool, v6: bool) -> Arc<Link> {
@@ -323,6 +430,7 @@ mod tests {
                 r.choose(false, None, &[]).unwrap(),
                 Proto::Tcp,
                 0,
+                Via::Vpn,
             ));
         }
         let on_a = leases.iter().filter(|l| l.link.id == "a").count();
@@ -332,7 +440,7 @@ mod tests {
     #[test]
     fn leases_release_their_slot() {
         let a = link("a", true, false);
-        let lease = Lease::new(a.clone(), Proto::Udp, a.epoch());
+        let lease = Lease::new(a.clone(), Proto::Udp, a.epoch(), Via::Vpn);
         assert_eq!(a.stats.udp_active.load(Ordering::Relaxed), 1);
         drop(lease);
         assert_eq!(a.stats.udp_active.load(Ordering::Relaxed), 0);
@@ -419,7 +527,7 @@ mod tests {
         let r = router(vec![link("a", true, false), link("b", true, false)], policy);
         let first = chosen(&r, Some("bank.example")).unwrap();
         let busy_link = r.links.get(&first).unwrap();
-        let _busy = Lease::new(busy_link.clone(), Proto::Tcp, busy_link.epoch());
+        let _busy = Lease::new(busy_link.clone(), Proto::Tcp, busy_link.epoch(), Via::Vpn);
         for _ in 0..5 {
             assert_eq!(
                 chosen(&r, Some("bank.example")).as_deref(),
@@ -452,7 +560,7 @@ mod tests {
             Policy::default(),
         );
         let first = r.choose(false, Some("site"), &[]).unwrap();
-        let _busy = Lease::new(first.clone(), Proto::Tcp, first.epoch());
+        let _busy = Lease::new(first.clone(), Proto::Tcp, first.epoch(), Via::Vpn);
         assert_ne!(r.choose(false, Some("site"), &[]).unwrap().id, first.id);
     }
 
@@ -525,17 +633,17 @@ mod tests {
     fn a_connection_opened_across_a_path_change_is_refused() {
         let a = link("a", true, false);
         let (epoch, _) = a.egress_snapshot();
-        let lease = Lease::new(a.clone(), Proto::Tcp, epoch);
+        let lease = Lease::new(a.clone(), Proto::Tcp, epoch, Via::Vpn);
         a.set_egress(Egress::Blocked);
-        let err = opened_on_path(&a, epoch, lease, ())
+        let err = opened_on_path(&a, Via::Vpn, epoch, lease, ())
             .err()
             .expect("a dial across a path change must be refused");
         assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
         assert_eq!(a.stats.failed.load(Ordering::Relaxed), 0);
 
         let (epoch, _) = a.egress_snapshot();
-        let lease = Lease::new(a.clone(), Proto::Tcp, epoch);
-        assert!(opened_on_path(&a, epoch, lease, ()).is_ok());
+        let lease = Lease::new(a.clone(), Proto::Tcp, epoch, Via::Vpn);
+        assert!(opened_on_path(&a, Via::Vpn, epoch, lease, ()).is_ok());
     }
 
     #[test]
@@ -548,15 +656,15 @@ mod tests {
         let b = r.links.get("b").unwrap();
         b.set_egress(tunnel_egress());
         let leases: Vec<Lease> = (0..10)
-            .map(|_| Lease::new(b.clone(), Proto::Udp, b.epoch()))
+            .map(|_| Lease::new(b.clone(), Proto::Udp, b.epoch(), Via::Vpn))
             .collect();
         let dns: SocketAddr = "8.8.8.8:53".parse().unwrap();
         let https: SocketAddr = "1.1.1.1:443".parse().unwrap();
         for _ in 0..5 {
-            assert_eq!(r.choose_dest(dns, None, &[]).unwrap().id, "b");
+            assert_eq!(r.choose_dest(dns, None, &[], Via::Vpn).unwrap().id, "b");
         }
         for _ in 0..5 {
-            assert_eq!(r.choose_dest(https, None, &[]).unwrap().id, "a");
+            assert_eq!(r.choose_dest(https, None, &[], Via::Vpn).unwrap().id, "a");
         }
         drop(leases);
     }
@@ -566,9 +674,9 @@ mod tests {
         let r = router(vec![link("a", true, false)], Policy::default());
         let dns: SocketAddr = "8.8.8.8:53".parse().unwrap();
         r.links.set_egress_policy(dns_policy(true));
-        assert!(r.choose_dest(dns, None, &[]).is_none());
+        assert!(r.choose_dest(dns, None, &[], Via::Vpn).is_none());
         r.links.set_egress_policy(dns_policy(false));
-        assert_eq!(r.choose_dest(dns, None, &[]).unwrap().id, "a");
+        assert_eq!(r.choose_dest(dns, None, &[], Via::Vpn).unwrap().id, "a");
     }
 
     #[test]
@@ -581,12 +689,268 @@ mod tests {
         r.links.set_egress_policy(dns_policy(true));
         let b = r.links.get("b").unwrap();
         b.set_egress(tunnel_egress());
-        let _busy = Lease::new(b.clone(), Proto::Udp, b.epoch());
+        let _busy = Lease::new(b.clone(), Proto::Udp, b.epoch(), Via::Vpn);
         let dns: SocketAddr = "8.8.8.8:53".parse().unwrap();
         let https: SocketAddr = "1.1.1.1:443".parse().unwrap();
-        assert_eq!(r.choose_dest(https, Some("site"), &[]).unwrap().id, "a");
+        assert_eq!(
+            r.choose_dest(https, Some("site"), &[], Via::Vpn)
+                .unwrap()
+                .id,
+            "a"
+        );
         for _ in 0..3 {
-            assert_eq!(r.choose_dest(dns, Some("site"), &[]).unwrap().id, "b");
+            assert_eq!(
+                r.choose_dest(dns, Some("site"), &[], Via::Vpn).unwrap().id,
+                "b"
+            );
         }
+    }
+
+    fn bypass_policy(names: &[&str]) -> Policy {
+        Policy {
+            bypass: names.iter().map(|n| (*n).to_owned()).collect(),
+            ..Policy::default()
+        }
+    }
+
+    fn behind_vpn(links: Vec<Arc<Link>>, policy: Policy) -> Router {
+        let r = router(links, policy);
+        r.links.set_egress_policy(EgressPolicy {
+            default: Egress::Blocked,
+            dns_needs_tunnel: true,
+        });
+        r
+    }
+
+    #[test]
+    fn only_listed_apps_skip_the_vpn() {
+        let r = behind_vpn(
+            vec![link("a", true, false)],
+            bypass_policy(&["Discord.exe"]),
+        );
+        let dest: SocketAddr = "162.159.128.233:443".parse().unwrap();
+        assert_eq!(r.via_for(dest, || Some("Discord.exe".into())), Via::Direct);
+        assert_eq!(r.via_for(dest, || Some("dIsCoRd.ExE".into())), Via::Direct);
+        assert_eq!(r.via_for(dest, || Some("chrome.exe".into())), Via::Vpn);
+        assert_eq!(r.via_for(dest, || None), Via::Vpn);
+    }
+
+    #[test]
+    fn dns_ipv6_and_unknown_apps_stay_in_the_vpn() {
+        let r = behind_vpn(vec![link("a", true, true)], bypass_policy(&["Discord.exe"]));
+        let dns: SocketAddr = "8.8.8.8:53".parse().unwrap();
+        let v6: SocketAddr = "[2606:4700:4700::1111]:443".parse().unwrap();
+        let v4: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        assert_eq!(r.via_for(dns, || panic!("DNS asked for the app")), Via::Vpn);
+        assert_eq!(r.via_for(v6, || panic!("IPv6 asked for the app")), Via::Vpn);
+        assert_eq!(r.via_for(v4, || Some("unknown.exe".into())), Via::Vpn);
+        assert_eq!(r.via_for(v4, || Some("Discord.exe".into())), Via::Direct);
+    }
+
+    #[test]
+    fn an_empty_list_never_looks_up_the_app() {
+        let empty = behind_vpn(vec![link("a", true, false)], Policy::default());
+        let dest: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let calls = Cell::new(0);
+        assert_eq!(
+            empty.via_for(dest, || {
+                calls.set(calls.get() + 1);
+                Some("Discord.exe".into())
+            }),
+            Via::Vpn
+        );
+        assert_eq!(calls.get(), 0);
+        assert!(!empty.needs_app_lookup(dest));
+
+        // Control: with a list, the app is looked up and can skip the VPN.
+        let listed = behind_vpn(
+            vec![link("a", true, false)],
+            bypass_policy(&["Discord.exe"]),
+        );
+        assert!(listed.needs_app_lookup(dest));
+        let calls = Cell::new(0);
+        assert_eq!(
+            listed.via_for(dest, || {
+                calls.set(calls.get() + 1);
+                Some("Discord.exe".into())
+            }),
+            Via::Direct
+        );
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn system_and_multipath_names_cannot_skip_the_vpn() {
+        let own = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .expect("test executable has a name");
+        let policy = bypass_policy(&[
+            "svchost.exe",
+            "System",
+            "MultiPath.exe",
+            own.as_str(),
+            "Discord.exe",
+        ]);
+        let r = behind_vpn(vec![link("a", true, false)], policy);
+        let dest: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        for name in [
+            "svchost.exe",
+            "SVCHOST.EXE",
+            "System",
+            "system",
+            "MultiPath.exe",
+            "multipath.EXE",
+            own.as_str(),
+        ] {
+            assert_eq!(
+                r.via_for(dest, || Some(name.into())),
+                Via::Vpn,
+                "{name} skipped the VPN"
+            );
+        }
+        assert_eq!(r.via_for(dest, || Some("Discord.exe".into())), Via::Direct);
+    }
+
+    #[test]
+    fn relaxed_mode_counts_as_vpn_mode() {
+        let r = router(
+            vec![link("a", true, false)],
+            bypass_policy(&["Discord.exe"]),
+        );
+        r.links.set_egress_policy(EgressPolicy {
+            default: Egress::Direct,
+            dns_needs_tunnel: true,
+        });
+        let dest: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        assert_eq!(r.via_for(dest, || Some("Discord.exe".into())), Via::Direct);
+
+        let off = router(
+            vec![link("a", true, false)],
+            bypass_policy(&["Discord.exe"]),
+        );
+        assert_eq!(off.via_for(dest, || Some("Discord.exe".into())), Via::Vpn);
+    }
+
+    #[test]
+    fn a_skipping_app_uses_a_blocked_network() {
+        let a = link("a", true, false);
+        let r = behind_vpn(vec![a.clone()], bypass_policy(&["Discord.exe"]));
+        a.set_egress(Egress::Blocked);
+        let dest: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        assert_eq!(r.via_for(dest, || Some("Discord.exe".into())), Via::Direct);
+        assert!(r.choose_dest(dest, None, &[], Via::Vpn).is_none());
+        assert_eq!(r.choose_dest(dest, None, &[], Via::Direct).unwrap().id, "a");
+        assert!(a.direct_usable());
+    }
+
+    #[test]
+    fn a_switched_off_network_carries_no_direct_flows() {
+        let mut policy = bypass_policy(&["Discord.exe"]);
+        policy.links.insert(
+            "off".into(),
+            LinkPolicy {
+                enabled: false,
+                weight: 5,
+            },
+        );
+        let r = behind_vpn(
+            vec![link("off", true, false), link("on", true, false)],
+            policy,
+        );
+        let dest: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        assert_eq!(r.via_for(dest, || Some("Discord.exe".into())), Via::Direct);
+        assert_eq!(
+            r.choose_dest(dest, None, &[], Via::Direct).unwrap().id,
+            "on"
+        );
+        assert!(r.choose_dest(dest, None, &["on"], Via::Direct).is_none());
+    }
+
+    #[test]
+    fn direct_flows_have_their_own_sticky_keys() {
+        let mut policy = bypass_policy(&["Discord.exe"]);
+        policy.sticky = true;
+        policy.links.insert(
+            "a".into(),
+            LinkPolicy {
+                enabled: true,
+                weight: 10,
+            },
+        );
+        policy.links.insert(
+            "b".into(),
+            LinkPolicy {
+                enabled: true,
+                weight: 1,
+            },
+        );
+        let r = behind_vpn(vec![link("a", true, false), link("b", true, false)], policy);
+        let a = r.links.get("a").unwrap();
+        let b = r.links.get("b").unwrap();
+        a.set_egress(tunnel_egress());
+        b.set_egress(tunnel_egress());
+        let dest: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        assert_eq!(
+            r.choose_dest(dest, Some("site"), &[], Via::Vpn).unwrap().id,
+            "a"
+        );
+
+        let mut flip = bypass_policy(&["Discord.exe"]);
+        flip.sticky = true;
+        flip.links.insert(
+            "a".into(),
+            LinkPolicy {
+                enabled: true,
+                weight: 1,
+            },
+        );
+        flip.links.insert(
+            "b".into(),
+            LinkPolicy {
+                enabled: true,
+                weight: 10,
+            },
+        );
+        r.set_policy(flip);
+        // The VPN keeps its sticky choice; direct flows start with their own.
+        assert_eq!(
+            r.choose_dest(dest, Some("site"), &[], Via::Vpn).unwrap().id,
+            "a"
+        );
+        assert_eq!(
+            r.choose_dest(dest, Some("site"), &[], Via::Direct)
+                .unwrap()
+                .id,
+            "b"
+        );
+
+        let mut back = bypass_policy(&["Discord.exe"]);
+        back.sticky = true;
+        back.links.insert(
+            "a".into(),
+            LinkPolicy {
+                enabled: true,
+                weight: 10,
+            },
+        );
+        back.links.insert(
+            "b".into(),
+            LinkPolicy {
+                enabled: true,
+                weight: 1,
+            },
+        );
+        r.set_policy(back);
+        assert_eq!(
+            r.choose_dest(dest, Some("site"), &[], Via::Direct)
+                .unwrap()
+                .id,
+            "b"
+        );
+        assert_eq!(
+            r.choose_dest(dest, Some("site"), &[], Via::Vpn).unwrap().id,
+            "a"
+        );
     }
 }

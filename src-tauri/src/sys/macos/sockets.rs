@@ -94,6 +94,11 @@ fn parse_endpoint(text: &str) -> Option<(Option<IpAddr>, u16)> {
     Some((Some(host.parse().ok()?), port))
 }
 
+/// Direct flows aren't supported outside Windows, so the lookup stays unclear.
+pub fn socket_owner(_tcp: bool, _local: std::net::SocketAddr) -> Option<u32> {
+    None
+}
+
 /// The executable name of a process, such as `Safari`.
 pub fn process_name(pid: u32) -> Option<String> {
     let mut buf = [0u8; 256];

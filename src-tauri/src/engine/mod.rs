@@ -43,7 +43,7 @@ pub use privileged::{run_helper, HELPER_ARG};
 pub use vpn::{pool_configs, PoolConfig, VpnConfig};
 
 use crate::net::links::Links;
-use crate::net::router::{Proto, Router};
+use crate::net::router::{Proto, Router, Via};
 #[cfg(target_os = "linux")]
 use crate::sys;
 #[cfg(target_os = "linux")]
@@ -207,9 +207,15 @@ async fn start_unix(
     let stack = IpStack::new(stack_config(), gate::Gate::new(device, router.clone()));
     let flows = Arc::new(Flows::default());
     let (stop, stopped) = watch::channel(false);
+    let sweep_router = router.clone();
     let tasks = vec![
         tokio::spawn(accept(stack, router, flows.clone(), stopped.clone())),
-        tokio::spawn(close_flows_on_lost_links(links, flows.clone(), stopped)),
+        tokio::spawn(close_flows_on_lost_links(
+            links,
+            sweep_router,
+            flows.clone(),
+            stopped,
+        )),
     ];
     log::info!("engine started");
     Ok(Engine {
@@ -267,6 +273,7 @@ async fn start_windows(
         )),
         tokio::spawn(close_flows_on_lost_links(
             links.clone(),
+            router.clone(),
             flows.clone(),
             stopped,
         )),
@@ -507,6 +514,7 @@ fn spawn_flow(
 /// closes the flows still on it, so apps reconnect instead of hanging.
 async fn close_flows_on_lost_links(
     links: Arc<Links>,
+    router: Arc<Router>,
     flows: Arc<Flows>,
     mut stop: watch::Receiver<bool>,
 ) {
@@ -516,17 +524,40 @@ async fn close_flows_on_lost_links(
             _ = tick.tick() => {}
             _ = stopped(&mut stop) => return,
         }
-        for link in links.all() {
-            let current = link.usable().then(|| link.epoch());
-            let closed = flows.abort_lost(&link.id, current);
-            if closed > 0 {
-                log::info!(
-                    "{}: closed {closed} flows after the network's path changed",
-                    link.id
-                );
-            }
+        close_lost_flows(&links, &router, &flows);
+    }
+}
+
+fn close_lost_flows(links: &Links, router: &Router, flows: &Flows) {
+    for link in links.all() {
+        let vpn = link.usable().then(|| link.epoch());
+        let direct =
+            (router.enabled(&link.id) && link.direct_usable()).then(|| link.direct_epoch());
+        let closed = flows.abort_lost_paths(&link.id, vpn, direct);
+        if closed > 0 {
+            log::info!(
+                "{}: closed {closed} flows after the network's path changed",
+                link.id
+            );
         }
     }
+}
+
+/// Works out whether a flow's program is on the skip-VPN list, off the async
+/// threads. Nothing is looked up while the list is empty or VPN mode is off.
+pub(crate) async fn flow_via(router: &Router, flow: &Flow) -> Via {
+    if !router.needs_app_lookup(flow.dst) {
+        return Via::Vpn;
+    }
+    let tcp = flow.proto == Proto::Tcp;
+    let local = flow.src;
+    let app = tokio::task::spawn_blocking(move || {
+        crate::sys::socket_owner(tcp, local).and_then(crate::sys::process_name)
+    })
+    .await
+    .ok()
+    .flatten();
+    router.via_for(flow.dst, || app)
 }
 
 #[cfg(test)]
@@ -612,5 +643,184 @@ mod tests {
         assert_eq!(v4, (1 << 32) - (1 << 24));
         let v6: u128 = capture_routes().filter(|r| r.0.is_ipv6()).map(size).sum();
         assert_eq!(v6, u128::MAX - ((1 << 112) - 1));
+    }
+
+    use crate::net::balancer::Policy;
+    use crate::net::links::{Egress, EgressPolicy, HealthState, Link, LinkInfo, Links};
+    use crate::net::router::Lease;
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    struct Sweep {
+        link: Arc<Link>,
+        links: Arc<Links>,
+        router: Arc<Router>,
+        flows: Arc<Flows>,
+    }
+
+    fn test_info() -> LinkInfo {
+        LinkInfo {
+            if_index: 1,
+            name: "wifi".into(),
+            description: String::new(),
+            kind: "wifi",
+            ipv4: Some(Ipv4Addr::new(192, 168, 1, 2)),
+            ipv6: None,
+            gateway: None,
+            speed_bps: None,
+            present: true,
+        }
+    }
+
+    fn tunnel() -> Egress {
+        Egress::Tunnel {
+            if_index: 42,
+            ipv4: Ipv4Addr::new(10, 9, 0, 2),
+        }
+    }
+
+    fn sweep_setup() -> Sweep {
+        let link = Arc::new(Link::new("wifi".into(), test_info()));
+        let links = Arc::new(Links::from_list(vec![link.clone()]));
+        let router = Arc::new(Router::new(links.clone(), Policy::default()));
+        links.set_egress_policy(EgressPolicy {
+            default: Egress::Blocked,
+            dns_needs_tunnel: true,
+        });
+        link.set_egress(tunnel());
+        Sweep {
+            link,
+            links,
+            router,
+            flows: Arc::new(Flows::default()),
+        }
+    }
+
+    fn flow_with(flows: &Flows, link: &Arc<Link>, port: u16, via: Via) -> Arc<Flow> {
+        let epoch = match via {
+            Via::Vpn => link.epoch(),
+            Via::Direct => link.direct_epoch(),
+        };
+        let flow = flows.open(
+            Proto::Tcp,
+            SocketAddr::from(([10, 77, 0, 1], port)),
+            SocketAddr::from(([1, 1, 1, 1], 443)),
+        );
+        let lease = Lease::new(link.clone(), Proto::Tcp, epoch, via);
+        flow.carried_by(&lease);
+        flow
+    }
+
+    async fn is_lost(flow: &Flow) -> bool {
+        tokio::time::timeout(Duration::from_millis(20), flow.lost.notified())
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test]
+    async fn a_vpn_change_keeps_direct_flows() {
+        let s = sweep_setup();
+        let direct = flow_with(&s.flows, &s.link, 1, Via::Direct);
+        close_lost_flows(&s.links, &s.router, &s.flows);
+        assert!(
+            !is_lost(&direct).await,
+            "an unchanged VPN path closed a direct flow"
+        );
+
+        s.link.set_egress(Egress::Blocked);
+        close_lost_flows(&s.links, &s.router, &s.flows);
+        assert!(!is_lost(&direct).await, "a VPN change closed a direct flow");
+
+        s.link.set_egress(tunnel());
+        s.link.record_failure();
+        s.link.record_failure();
+        close_lost_flows(&s.links, &s.router, &s.flows);
+        assert!(
+            !is_lost(&direct).await,
+            "a dead tunnel closed a direct flow"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_address_closes_direct_flows() {
+        let s = sweep_setup();
+        let direct = flow_with(&s.flows, &s.link, 1, Via::Direct);
+        s.links.refresh_with(vec![("wifi".into(), test_info())]);
+        close_lost_flows(&s.links, &s.router, &s.flows);
+        assert!(
+            !is_lost(&direct).await,
+            "an unchanged card closed a direct flow"
+        );
+
+        let mut fresh = test_info();
+        fresh.ipv4 = Some(Ipv4Addr::new(192, 168, 1, 9));
+        s.links.refresh_with(vec![("wifi".into(), fresh)]);
+        close_lost_flows(&s.links, &s.router, &s.flows);
+        assert!(
+            is_lost(&direct).await,
+            "a new address kept a direct flow open"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_direct_flow_survives_the_links_normal_health_going_down() {
+        let s = sweep_setup();
+        let direct = flow_with(&s.flows, &s.link, 1, Via::Direct);
+        s.link.record_failure();
+        s.link.record_failure();
+        assert_eq!(s.link.health.lock().unwrap().state, HealthState::Down);
+        close_lost_flows(&s.links, &s.router, &s.flows);
+        assert!(
+            !is_lost(&direct).await,
+            "tunnel health down closed a direct flow"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_health_down_closes_only_direct_flows() {
+        let s = sweep_setup();
+        s.link.record_success(Some(10));
+        let direct = flow_with(&s.flows, &s.link, 1, Via::Direct);
+        let vpn = flow_with(&s.flows, &s.link, 2, Via::Vpn);
+        close_lost_flows(&s.links, &s.router, &s.flows);
+        assert!(
+            !is_lost(&direct).await,
+            "a healthy link closed a direct flow"
+        );
+        assert!(!is_lost(&vpn).await, "a healthy link closed a VPN flow");
+
+        s.link.record_direct_failure();
+        s.link.record_direct_failure();
+        close_lost_flows(&s.links, &s.router, &s.flows);
+        assert!(
+            is_lost(&direct).await,
+            "direct health down kept a direct flow"
+        );
+        assert!(!is_lost(&vpn).await, "direct health down closed a VPN flow");
+    }
+
+    #[tokio::test]
+    async fn a_switched_off_link_closes_direct_flows() {
+        let s = sweep_setup();
+        let direct = flow_with(&s.flows, &s.link, 1, Via::Direct);
+        close_lost_flows(&s.links, &s.router, &s.flows);
+        assert!(
+            !is_lost(&direct).await,
+            "a healthy link closed a direct flow"
+        );
+
+        let mut policy = Policy::default();
+        policy.links.insert(
+            "wifi".into(),
+            crate::net::balancer::LinkPolicy {
+                enabled: false,
+                weight: 5,
+            },
+        );
+        s.router.set_policy(policy);
+        close_lost_flows(&s.links, &s.router, &s.flows);
+        assert!(
+            is_lost(&direct).await,
+            "a switched off link kept a direct flow"
+        );
     }
 }

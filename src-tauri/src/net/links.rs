@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -141,6 +141,8 @@ pub struct Link {
     pub id: String,
     pub info: RwLock<LinkInfo>,
     path: RwLock<Path>,
+    direct_epoch: AtomicU64,
+    direct_health: Mutex<Health>,
     vpn_note: Mutex<VpnNote>,
     pub stats: LinkStats,
     pub health: Mutex<Health>,
@@ -157,6 +159,8 @@ impl Link {
                 egress: Egress::Direct,
                 epoch: 0,
             }),
+            direct_epoch: AtomicU64::new(0),
+            direct_health: Mutex::new(Health::unknown()),
             vpn_note: Mutex::new(VpnNote::default()),
             stats: LinkStats::default(),
             health: Mutex::new(Health::unknown()),
@@ -168,6 +172,51 @@ impl Link {
                 history: VecDeque::from(vec![(0, 0); HISTORY_LEN]),
             }),
             meters: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn direct_epoch(&self) -> u64 {
+        self.direct_epoch.load(Ordering::Acquire)
+    }
+
+    /// The direct epoch and the real card, read together.
+    pub fn direct_snapshot(&self) -> (u64, LinkInfo) {
+        let info = self.info.read().unwrap().clone();
+        let epoch = self.direct_epoch.load(Ordering::Acquire);
+        (epoch, info)
+    }
+
+    pub fn direct_usable(&self) -> bool {
+        let present_v4 = {
+            let info = self.info.read().unwrap();
+            info.present && info.ipv4.is_some()
+        };
+        if !present_v4 {
+            return false;
+        }
+        if self.path.read().unwrap().egress == Egress::Direct {
+            self.health.lock().unwrap().state != HealthState::Down
+        } else {
+            self.direct_health.lock().unwrap().state != HealthState::Down
+        }
+    }
+
+    fn note_direct_change(&self) {
+        self.direct_epoch.fetch_add(1, Ordering::Release);
+        *self.direct_health.lock().unwrap() = Health::unknown();
+    }
+
+    pub fn record_direct_success(&self) {
+        let mut h = self.direct_health.lock().unwrap();
+        h.state = HealthState::Up;
+        h.consecutive_failures = 0;
+    }
+
+    pub fn record_direct_failure(&self) {
+        let mut h = self.direct_health.lock().unwrap();
+        h.consecutive_failures += 1;
+        if h.consecutive_failures >= 2 {
+            h.state = HealthState::Down;
         }
     }
 
@@ -486,6 +535,9 @@ impl LinkList {
                             reset_health = true;
                             changed = true;
                         }
+                        if presence || ipv4 || if_index {
+                            link.note_direct_change();
+                        }
                         if vpn_mode && (presence || ipv4 || if_index) {
                             reset_path = true;
                         }
@@ -495,6 +547,7 @@ impl LinkList {
                         if info.present {
                             info.present = false;
                             changed = true;
+                            link.note_direct_change();
                             if vpn_mode {
                                 reset_path = true;
                             }
@@ -529,6 +582,7 @@ pub struct Links {
     /// Interface index of the network Windows routes through by default
     /// (0 when unknown).
     default_if: AtomicU32,
+    bypass_listed: AtomicBool,
 }
 
 impl Links {
@@ -570,6 +624,14 @@ impl Links {
 
     pub fn dns_needs_tunnel(&self) -> bool {
         self.list.read().unwrap().policy.dns_needs_tunnel
+    }
+
+    pub fn bypass_listed(&self) -> bool {
+        self.bypass_listed.load(Ordering::Relaxed)
+    }
+
+    pub fn set_bypass_listed(&self, listed: bool) {
+        self.bypass_listed.store(listed, Ordering::Relaxed);
     }
 
     /// Re-reads the adapters. Links keep their identity, egress and counters,
@@ -628,6 +690,7 @@ impl Links {
                 policy: EgressPolicy::default(),
             }),
             default_if: AtomicU32::new(0),
+            bypass_listed: AtomicBool::new(false),
         }
     }
 }
@@ -926,5 +989,111 @@ mod tests {
         assert_eq!(wifi.egress_info().if_index, 42);
         assert_eq!(wifi.egress_info().ipv4, Some(Ipv4Addr::new(10, 9, 0, 2)));
         assert_eq!(wifi.info().ipv4, Some(Ipv4Addr::new(192, 168, 1, 9)));
+    }
+
+    #[test]
+    fn direct_snapshot_is_the_real_card_behind_the_vpn() {
+        let link = Link::new("wifi".into(), test_info());
+        link.set_egress(tunnel());
+        let (epoch, info) = link.direct_snapshot();
+        assert_eq!(epoch, link.direct_epoch());
+        assert_eq!(info.if_index, 1);
+        assert_eq!(info.ipv4, Some(Ipv4Addr::new(192, 168, 1, 2)));
+        assert!(link.direct_usable());
+    }
+
+    #[test]
+    fn direct_epoch_tracks_the_real_card_not_the_vpn() {
+        let existing = Arc::new(Link::new("wifi".into(), test_info()));
+        let links = Links::from_list(vec![existing.clone()]);
+        links.set_egress_policy(EgressPolicy {
+            default: Egress::Blocked,
+            dns_needs_tunnel: true,
+        });
+        let epoch = existing.direct_epoch();
+        assert!(existing.direct_usable());
+        existing.record_direct_failure();
+        existing.record_direct_failure();
+        assert!(!existing.direct_usable());
+        existing.set_egress(tunnel());
+        assert_eq!(existing.direct_epoch(), epoch);
+        assert!(!existing.direct_usable());
+        links.set_egress_policy(EgressPolicy {
+            default: Egress::Blocked,
+            dns_needs_tunnel: true,
+        });
+        assert_eq!(existing.direct_epoch(), epoch);
+
+        let mut fresh = test_info();
+        fresh.ipv4 = Some(Ipv4Addr::new(192, 168, 1, 9));
+        links
+            .list
+            .write()
+            .unwrap()
+            .update(vec![("wifi".into(), fresh)]);
+        assert!(existing.direct_epoch() > epoch);
+        assert!(existing.direct_usable());
+        let epoch = existing.direct_epoch();
+
+        let mut fresh = test_info();
+        fresh.if_index = 9;
+        links
+            .list
+            .write()
+            .unwrap()
+            .update(vec![("wifi".into(), fresh)]);
+        assert!(existing.direct_epoch() > epoch);
+        let epoch = existing.direct_epoch();
+
+        links.list.write().unwrap().update(vec![]);
+        assert!(existing.direct_epoch() > epoch);
+        assert!(!existing.direct_usable());
+    }
+
+    #[test]
+    fn direct_epoch_grows_without_vpn_mode_too() {
+        let existing = Arc::new(Link::new("wifi".into(), test_info()));
+        let links = Links::from_list(vec![existing.clone()]);
+        let epoch = existing.direct_epoch();
+        let mut fresh = test_info();
+        fresh.ipv4 = Some(Ipv4Addr::new(192, 168, 1, 9));
+        links
+            .list
+            .write()
+            .unwrap()
+            .update(vec![("wifi".into(), fresh)]);
+        assert!(existing.direct_epoch() > epoch);
+    }
+
+    #[test]
+    fn direct_usable_uses_normal_health_on_a_direct_link() {
+        let link = Arc::new(Link::new("wifi".into(), test_info()));
+        let links = Links::from_list(vec![link.clone()]);
+        links.set_egress_policy(EgressPolicy {
+            default: Egress::Direct,
+            dns_needs_tunnel: true,
+        });
+        assert!(link.direct_usable());
+        link.record_failure();
+        link.record_failure();
+        assert!(!link.direct_usable());
+    }
+
+    #[test]
+    fn direct_usable_ignores_tunnel_health() {
+        let link = Link::new("wifi".into(), test_info());
+        link.set_egress(tunnel());
+        link.record_failure();
+        link.record_failure();
+        assert_eq!(link.health.lock().unwrap().state, HealthState::Down);
+        assert!(link.direct_usable());
+        link.record_direct_failure();
+        link.record_direct_failure();
+        assert!(!link.direct_usable());
+        link.record_success(Some(10));
+        assert_eq!(link.health.lock().unwrap().state, HealthState::Up);
+        assert!(!link.direct_usable());
+        link.record_direct_success();
+        assert!(link.direct_usable());
     }
 }

@@ -20,9 +20,10 @@ const DATAGRAM_BUFFER: usize = MTU as usize;
 
 pub async fn handle(inbound: IpStackUdpStream, router: Arc<Router>, flow: Arc<Flow>) {
     let dst = flow.dst;
+    let via = super::flow_via(&router, &flow).await;
     // QUIC hides the site name, so flows stick by destination address.
     let key = dst.ip().to_string();
-    let (lease, socket) = match router.bind_udp(dst, Some(&key)) {
+    let (lease, socket) = match router.bind_udp(dst, Some(&key), via) {
         Ok(bound) => bound,
         Err(err) => {
             log::debug!("udp {dst}: {err}");

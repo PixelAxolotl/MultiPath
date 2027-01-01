@@ -1,5 +1,5 @@
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::windows::io::AsRawSocket;
 
 use socket2::Socket;
@@ -138,6 +138,107 @@ pub fn socket_owners(tun_v4: Ipv4Addr, tun_v6: Ipv6Addr) -> SocketOwners {
     owners
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Row {
+    tcp: bool,
+    local: IpAddr,
+    port: u16,
+    pid: u32,
+}
+
+fn matches_local(row: IpAddr, local: IpAddr, tcp: bool) -> bool {
+    if row == local {
+        return true;
+    }
+    match (row, local) {
+        (IpAddr::V6(row), IpAddr::V4(local)) => {
+            if row.to_ipv4_mapped() == Some(local) {
+                return true;
+            }
+            !tcp && (row.is_unspecified()
+                || row.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified()))
+        }
+        (IpAddr::V4(row), IpAddr::V4(_)) => !tcp && row.is_unspecified(),
+        (IpAddr::V6(row), IpAddr::V6(_)) => !tcp && row.is_unspecified(),
+        (IpAddr::V4(_), IpAddr::V6(_)) => false,
+    }
+}
+
+fn owner_from_rows(tcp: bool, local: SocketAddr, rows: &[Row]) -> Option<u32> {
+    let mut owner = None;
+    for row in rows {
+        if row.pid == 0 || row.tcp != tcp || row.port != local.port() {
+            continue;
+        }
+        if !matches_local(row.local, local.ip(), tcp) {
+            continue;
+        }
+        match owner {
+            None => owner = Some(row.pid),
+            Some(pid) if pid != row.pid => return None,
+            Some(_) => {}
+        }
+    }
+    owner
+}
+
+/// The owning process of the app's local socket, or `None` if it is unclear.
+pub fn socket_owner(tcp: bool, local: SocketAddr) -> Option<u32> {
+    let mut table_rows = Vec::new();
+    if tcp {
+        if let Some(buf) = read_table(|p, s| unsafe {
+            GetExtendedTcpTable(p, s, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_ALL, 0)
+        }) {
+            for r in rows::<MIB_TCPROW_OWNER_PID>(&buf) {
+                table_rows.push(Row {
+                    tcp: true,
+                    local: IpAddr::V4(Ipv4Addr::from(r.dwLocalAddr.to_ne_bytes())),
+                    port: port(r.dwLocalPort),
+                    pid: r.dwOwningPid,
+                });
+            }
+        }
+        if let Some(buf) = read_table(|p, s| unsafe {
+            GetExtendedTcpTable(p, s, 0, AF_INET6 as u32, TCP_TABLE_OWNER_PID_ALL, 0)
+        }) {
+            for r in rows::<MIB_TCP6ROW_OWNER_PID>(&buf) {
+                table_rows.push(Row {
+                    tcp: true,
+                    local: IpAddr::V6(Ipv6Addr::from(r.ucLocalAddr)),
+                    port: port(r.dwLocalPort),
+                    pid: r.dwOwningPid,
+                });
+            }
+        }
+    } else {
+        if let Some(buf) = read_table(|p, s| unsafe {
+            GetExtendedUdpTable(p, s, 0, AF_INET as u32, UDP_TABLE_OWNER_PID, 0)
+        }) {
+            for r in rows::<MIB_UDPROW_OWNER_PID>(&buf) {
+                table_rows.push(Row {
+                    tcp: false,
+                    local: IpAddr::V4(Ipv4Addr::from(r.dwLocalAddr.to_ne_bytes())),
+                    port: port(r.dwLocalPort),
+                    pid: r.dwOwningPid,
+                });
+            }
+        }
+        if let Some(buf) = read_table(|p, s| unsafe {
+            GetExtendedUdpTable(p, s, 0, AF_INET6 as u32, UDP_TABLE_OWNER_PID, 0)
+        }) {
+            for r in rows::<MIB_UDP6ROW_OWNER_PID>(&buf) {
+                table_rows.push(Row {
+                    tcp: false,
+                    local: IpAddr::V6(Ipv6Addr::from(r.ucLocalAddr)),
+                    port: port(r.dwLocalPort),
+                    pid: r.dwOwningPid,
+                });
+            }
+        }
+    }
+    owner_from_rows(tcp, local, &table_rows)
+}
+
 /// The executable name of a process, such as `chrome.exe`.
 pub fn process_name(pid: u32) -> Option<String> {
     match pid {
@@ -159,5 +260,107 @@ pub fn process_name(pid: u32) -> Option<String> {
         }
         let path = String::from_utf16_lossy(&buf[..len as usize]);
         path.rsplit('\\').next().map(str::to_owned)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(tcp: bool, ip: &str, port: u16, pid: u32) -> Row {
+        Row {
+            tcp,
+            local: ip.parse().unwrap(),
+            port,
+            pid,
+        }
+    }
+
+    #[test]
+    fn a_shared_port_has_no_owner() {
+        let local: SocketAddr = "10.77.0.1:52000".parse().unwrap();
+        assert_eq!(
+            owner_from_rows(
+                true,
+                local,
+                &[
+                    row(true, "10.77.0.1", 52000, 42),
+                    row(true, "10.77.0.1", 52000, 42)
+                ]
+            ),
+            Some(42)
+        );
+        assert_eq!(
+            owner_from_rows(
+                true,
+                local,
+                &[
+                    row(true, "10.77.0.1", 52000, 42),
+                    row(true, "10.77.0.1", 52000, 43)
+                ]
+            ),
+            None
+        );
+        // TIME_WAIT rows carry PID 0 and must not count as an owner.
+        assert_eq!(
+            owner_from_rows(
+                true,
+                local,
+                &[
+                    row(true, "10.77.0.1", 52000, 0),
+                    row(true, "10.77.0.1", 52000, 42)
+                ]
+            ),
+            Some(42)
+        );
+        assert_eq!(
+            owner_from_rows(true, local, &[row(true, "10.77.0.1", 52000, 0)]),
+            None
+        );
+    }
+
+    #[test]
+    fn matches_dual_stack_and_udp_wildcard_sockets() {
+        let tcp: SocketAddr = "10.77.0.1:52000".parse().unwrap();
+        assert_eq!(
+            owner_from_rows(true, tcp, &[row(true, "::ffff:10.77.0.1", 52000, 7)]),
+            Some(7)
+        );
+        // TCP matches only the adapter's exact address, not a wildcard.
+        assert_eq!(
+            owner_from_rows(true, tcp, &[row(true, "0.0.0.0", 52000, 7)]),
+            None
+        );
+
+        let udp: SocketAddr = "10.77.0.1:5353".parse().unwrap();
+        for wildcard in ["0.0.0.0", "::", "::ffff:0.0.0.0"] {
+            assert_eq!(
+                owner_from_rows(false, udp, &[row(false, wildcard, 5353, 9)]),
+                Some(9),
+                "{wildcard}"
+            );
+        }
+        assert_eq!(
+            owner_from_rows(false, udp, &[row(false, "::ffff:10.77.0.1", 5353, 9)]),
+            Some(9)
+        );
+        assert_eq!(
+            owner_from_rows(false, udp, &[row(false, "0.0.0.0", 5354, 9)]),
+            None
+        );
+    }
+
+    #[test]
+    fn socket_owner_finds_its_own_tcp_and_udp_sockets() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        assert_eq!(
+            socket_owner(true, client.local_addr().unwrap()),
+            Some(std::process::id())
+        );
+
+        let udp = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let local = udp.local_addr().unwrap();
+        assert_eq!(socket_owner(false, local), Some(std::process::id()));
     }
 }

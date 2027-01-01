@@ -161,6 +161,7 @@ impl Settings {
             sticky: self.sticky,
             adaptive: self.adaptive,
             block_ipv6: !self.capture_ipv6,
+            bypass: Vec::new(),
         }
     }
 

@@ -32,6 +32,8 @@ pub struct Policy {
     pub adaptive: bool,
     /// Refuse IPv6 flows, so apps fall back to IPv4.
     pub block_ipv6: bool,
+    /// Program file names whose IPv4 flows skip the VPN.
+    pub bypass: Vec<String>,
 }
 
 impl Policy {

@@ -10,7 +10,7 @@ use std::time::Instant;
 use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 
-use crate::net::router::{Lease, Proto};
+use crate::net::router::{Lease, Proto, Via};
 
 pub struct Flow {
     pub id: u64,
@@ -23,6 +23,7 @@ pub struct Flow {
     /// Id of the network carrying the flow, once it's connected.
     pub link: OnceLock<String>,
     epoch: OnceLock<u64>,
+    via: OnceLock<Via>,
     pub rx: AtomicU64,
     pub tx: AtomicU64,
     /// Told when a TCP flow's network has gone, so its relay can close the
@@ -41,10 +42,11 @@ impl Flow {
         self.tx.fetch_add(n, Ordering::Relaxed);
     }
 
-    /// Sets link and epoch together; the epoch is published first so a sweep
-    /// never sees a link without its epoch.
+    /// Sets link, epoch and via together; everything a sweep reads is
+    /// published before the link.
     pub fn carried_by(&self, lease: &Lease) {
         let _ = self.epoch.set(lease.epoch());
+        let _ = self.via.set(lease.via());
         let _ = self.link.set(lease.link.id.clone());
     }
 
@@ -87,6 +89,7 @@ impl Flows {
             host: OnceLock::new(),
             link: OnceLock::new(),
             epoch: OnceLock::new(),
+            via: OnceLock::new(),
             rx: AtomicU64::new(0),
             tx: AtomicU64::new(0),
             lost: Notify::new(),
@@ -124,11 +127,22 @@ impl Flows {
     /// Closes flows on `link_id`: all of them for `None`, or only those whose
     /// epoch differs from `Some(current)`. Returns how many were closed.
     pub fn abort_lost(&self, link_id: &str, current: Option<u64>) -> usize {
+        self.abort_lost_paths(link_id, current, current)
+    }
+
+    /// Like `abort_lost`, judging VPN and direct flows by their own epochs.
+    pub fn abort_lost_paths(&self, link_id: &str, vpn: Option<u64>, direct: Option<u64>) -> usize {
         let flows: Vec<Arc<Flow>> = self
             .snapshot()
             .into_iter()
             .filter(|f| f.link.get().map(String::as_str) == Some(link_id))
-            .filter(|f| current.is_none_or(|epoch| f.epoch.get().copied() != Some(epoch)))
+            .filter(|f| {
+                let current = match f.via.get().copied().unwrap_or(Via::Vpn) {
+                    Via::Vpn => vpn,
+                    Via::Direct => direct,
+                };
+                current.is_none_or(|epoch| f.epoch.get().copied() != Some(epoch))
+            })
             .collect();
         flows.iter().filter(|f| f.lose()).count()
     }
@@ -233,5 +247,64 @@ mod tests {
         }
         let left: Vec<_> = flows.snapshot().iter().map(|f| f.src.port()).collect();
         assert_eq!(left, vec![2]);
+    }
+
+    #[tokio::test]
+    async fn flows_on_a_shared_link_are_judged_by_their_own_path() {
+        let flows = Arc::new(Flows::default());
+        let direct = flows.open(Proto::Tcp, addr(1), addr(443));
+        direct.epoch.set(5).unwrap();
+        direct.via.set(Via::Direct).unwrap();
+        direct.link.set("wifi".into()).unwrap();
+        let vpn = flows.open(Proto::Tcp, addr(2), addr(443));
+        vpn.epoch.set(7).unwrap();
+        vpn.via.set(Via::Vpn).unwrap();
+        vpn.link.set("wifi".into()).unwrap();
+
+        // A VPN path change (epoch 8) closes only the VPN flow.
+        assert_eq!(flows.abort_lost_paths("wifi", Some(8), Some(5)), 1);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), vpn.lost.notified())
+                .await
+                .is_ok()
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), direct.lost.notified())
+                .await
+                .is_err()
+        );
+
+        // Losing the direct path closes the direct flow too.
+        assert_eq!(flows.abort_lost_paths("wifi", Some(8), None), 1);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), direct.lost.notified())
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn carried_by_publishes_via_before_link() {
+        let flows = Flows::default();
+        let link = Arc::new(crate::net::links::Link::new(
+            "wifi".into(),
+            crate::net::links::LinkInfo {
+                if_index: 1,
+                name: "wifi".into(),
+                description: String::new(),
+                kind: "wifi",
+                ipv4: Some(std::net::Ipv4Addr::new(192, 168, 1, 2)),
+                ipv6: None,
+                gateway: None,
+                speed_bps: None,
+                present: true,
+            },
+        ));
+        let flow = flows.open(Proto::Tcp, addr(1), addr(443));
+        let lease = Lease::new(link.clone(), Proto::Tcp, 3, Via::Direct);
+        flow.carried_by(&lease);
+        assert_eq!(flow.epoch.get(), Some(&3));
+        assert_eq!(flow.via.get(), Some(&Via::Direct));
+        assert_eq!(flow.link.get().map(String::as_str), Some("wifi"));
     }
 }
