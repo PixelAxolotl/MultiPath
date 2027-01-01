@@ -25,17 +25,19 @@ pub async fn handle(packet: IpStackUnknownTransport, router: Arc<Router>) {
         return;
     };
     let data = data.to_vec();
-    let Some((if_index, source)) =
-        router
-            .choose(false, Some(&dest.to_string()), &[])
-            .and_then(|link| {
-                let info = link.egress_info();
-                Some((info.if_index, info.ipv4?))
-            })
+    let Some((link, epoch, if_index, source)) = router
+        .choose(false, Some(&dest.to_string()), &[])
+        .and_then(|link| {
+            let (epoch, info) = link.egress_snapshot();
+            Some((link, epoch, info.if_index, info.ipv4?))
+        })
     else {
         return;
     };
     let echoed = tokio::task::spawn_blocking(move || {
+        if link.epoch() != epoch {
+            return None;
+        }
         sys::icmp_echo(if_index, source, dest, &data, TTL, ECHO_TIMEOUT_MS)
     })
     .await;

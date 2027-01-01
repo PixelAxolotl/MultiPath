@@ -44,10 +44,10 @@ async fn probe_ipv6(link: &Link) -> Option<bool> {
 
 /// Probes `link` and records the result.
 async fn check(link: &Link) {
-    let egress = link.egress();
+    let epoch = link.epoch();
     let (rtt, ipv6_ok) = tokio::join!(probe(link), probe_ipv6(link));
-    // An egress change resets health; a result for the old one is stale.
-    if link.egress() != egress {
+    // A path change resets health; a result for the old one is stale.
+    if link.epoch() != epoch {
         return;
     }
     link.set_ipv6_ok(ipv6_ok.unwrap_or(rtt.is_some()));
@@ -59,7 +59,7 @@ async fn check(link: &Link) {
             // than after the interval, takes a dead link out in seconds.
             if link.usable() {
                 let retry = probe(link).await;
-                if link.egress() == egress {
+                if link.epoch() == epoch {
                     match retry {
                         Some(ms) => link.record_success(Some(ms)),
                         None => link.record_failure(),

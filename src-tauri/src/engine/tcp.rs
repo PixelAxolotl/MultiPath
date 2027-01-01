@@ -53,7 +53,7 @@ pub async fn handle(mut inbound: IpStackTcpStream, router: Arc<Router>, flow: Ar
             return;
         }
     };
-    let _ = flow.link.set(lease.link.id.clone());
+    flow.carried_by(&lease);
 
     let (mut out_r, mut out_w) = outbound.into_split();
     if !first.is_empty() {

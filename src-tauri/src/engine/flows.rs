@@ -10,7 +10,7 @@ use std::time::Instant;
 use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 
-use crate::net::router::Proto;
+use crate::net::router::{Lease, Proto};
 
 pub struct Flow {
     pub id: u64,
@@ -22,6 +22,7 @@ pub struct Flow {
     pub host: OnceLock<String>,
     /// Id of the network carrying the flow, once it's connected.
     pub link: OnceLock<String>,
+    epoch: OnceLock<u64>,
     pub rx: AtomicU64,
     pub tx: AtomicU64,
     /// Told when a TCP flow's network has gone, so its relay can close the
@@ -38,6 +39,13 @@ impl Flow {
 
     pub fn add_tx(&self, n: u64) {
         self.tx.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Sets link and epoch together; the epoch is published first so a sweep
+    /// never sees a link without its epoch.
+    pub fn carried_by(&self, lease: &Lease) {
+        let _ = self.epoch.set(lease.epoch());
+        let _ = self.link.set(lease.link.id.clone());
     }
 
     fn abort(&self) {
@@ -78,6 +86,7 @@ impl Flows {
             started: Instant::now(),
             host: OnceLock::new(),
             link: OnceLock::new(),
+            epoch: OnceLock::new(),
             rx: AtomicU64::new(0),
             tx: AtomicU64::new(0),
             lost: Notify::new(),
@@ -108,12 +117,14 @@ impl Flows {
         self.map.lock().unwrap().len()
     }
 
-    /// Closes every flow on `link_id`. Returns how many were closed.
-    pub fn abort_on_link(&self, link_id: &str) -> usize {
+    /// Closes flows on `link_id`: all of them for `None`, or only those whose
+    /// epoch differs from `Some(current)`. Returns how many were closed.
+    pub fn abort_lost(&self, link_id: &str, current: Option<u64>) -> usize {
         let flows: Vec<Arc<Flow>> = self
             .snapshot()
             .into_iter()
             .filter(|f| f.link.get().map(String::as_str) == Some(link_id))
+            .filter(|f| current.is_none_or(|epoch| f.epoch.get().copied() != Some(epoch)))
             .collect();
         flows.iter().filter(|f| f.lose()).count()
     }
@@ -145,6 +156,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn flows_on_an_old_path_are_closed() {
+        let flows = Arc::new(Flows::default());
+        let mut tasks = Vec::new();
+        for (port, epoch) in [(1, 1), (2, 2)] {
+            let flow = flows.open(Proto::Tcp, addr(port), addr(443));
+            flow.epoch.set(epoch).unwrap();
+            flow.link.set("wifi".into()).unwrap();
+            let guard = FlowGuard {
+                flows: flows.clone(),
+                flow: flow.clone(),
+            };
+            let task = tokio::spawn(async move {
+                guard.flow.lost.notified().await;
+            });
+            flows.set_abort(flow.id, task.abort_handle());
+            tasks.push(task);
+        }
+
+        assert_eq!(flows.abort_lost("wifi", Some(2)), 1);
+        assert_eq!(flows.abort_lost("wifi", Some(2)), 0);
+        for task in tasks {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(50), task).await;
+        }
+        let left: Vec<_> = flows.snapshot().iter().map(|f| f.src.port()).collect();
+        assert_eq!(left, vec![2]);
+    }
+
+    #[tokio::test]
     async fn aborting_a_link_closes_only_its_flows() {
         let flows = Arc::new(Flows::default());
         let mut tasks = Vec::new();
@@ -170,9 +209,9 @@ mod tests {
             flows.set_abort(flow.id, task.abort_handle());
             tasks.push(task);
         }
-        assert_eq!(flows.abort_on_link("wifi"), 2);
+        assert_eq!(flows.abort_lost("wifi", None), 2);
         // Still closing: not counted again.
-        assert_eq!(flows.abort_on_link("wifi"), 0);
+        assert_eq!(flows.abort_lost("wifi", None), 0);
         for task in tasks {
             let _ = tokio::time::timeout(std::time::Duration::from_millis(50), task).await;
         }

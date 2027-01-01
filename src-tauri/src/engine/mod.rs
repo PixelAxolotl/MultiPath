@@ -446,14 +446,13 @@ async fn close_flows_on_lost_links(
             _ = stopped(&mut stop) => return,
         }
         for link in links.all() {
-            if !link.usable() {
-                let closed = flows.abort_on_link(&link.id);
-                if closed > 0 {
-                    log::info!(
-                        "{}: closed {closed} flows after the network was lost",
-                        link.id
-                    );
-                }
+            let current = link.usable().then(|| link.epoch());
+            let closed = flows.abort_lost(&link.id, current);
+            if closed > 0 {
+                log::info!(
+                    "{}: closed {closed} flows after the network's path changed",
+                    link.id
+                );
             }
         }
     }

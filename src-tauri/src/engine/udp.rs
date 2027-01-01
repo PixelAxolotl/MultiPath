@@ -29,11 +29,11 @@ pub async fn handle(inbound: IpStackUdpStream, router: Arc<Router>, flow: Arc<Fl
             return;
         }
     };
+    flow.carried_by(&lease);
     if let Err(err) = socket.connect(dst).await {
         log::debug!("udp {dst}: {err}");
         return;
     }
-    let _ = flow.link.set(lease.link.id.clone());
 
     let (mut in_r, mut in_w) = tokio::io::split(inbound);
     let mut up = vec![0u8; DATAGRAM_BUFFER];

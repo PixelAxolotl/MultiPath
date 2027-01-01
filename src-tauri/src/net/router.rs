@@ -30,15 +30,25 @@ pub enum Proto {
 pub struct Lease {
     pub link: Arc<Link>,
     proto: Proto,
+    epoch: u64,
     meter: Arc<Meter>,
 }
 
 impl Lease {
-    fn new(link: Arc<Link>, proto: Proto) -> Lease {
+    fn new(link: Arc<Link>, proto: Proto, epoch: u64) -> Lease {
         counter(&link, proto).fetch_add(1, Ordering::Relaxed);
         link.stats.opened.fetch_add(1, Ordering::Relaxed);
         let meter = link.meter();
-        Lease { link, proto, meter }
+        Lease {
+            link,
+            proto,
+            epoch,
+            meter,
+        }
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     pub fn count_rx(&self, n: u64) {
@@ -179,9 +189,16 @@ impl Router {
             let Some(link) = self.choose_dest(dest, sticky_key, &exclude) else {
                 break;
             };
-            let lease = Lease::new(link.clone(), Proto::Tcp);
-            match dial::tcp(&link.egress_info(), dest, CONNECT_TIMEOUT).await {
-                Ok(stream) => return Ok((lease, stream)),
+            let (epoch, info) = link.egress_snapshot();
+            let lease = Lease::new(link.clone(), Proto::Tcp, epoch);
+            match dial::tcp(&info, dest, CONNECT_TIMEOUT).await {
+                Ok(stream) => match opened_on_path(&link, epoch, lease, stream) {
+                    Ok(connected) => return Ok(connected),
+                    Err(err) => {
+                        log::debug!("{dest} via {}: {err}", link.id);
+                        last_err = err;
+                    }
+                },
                 Err(err) => {
                     link.stats.failed.fetch_add(1, Ordering::Relaxed);
                     log::debug!("{dest} via {}: {err}", link.id);
@@ -206,8 +223,18 @@ impl Router {
             let Some(link) = self.choose_dest(dest, sticky_key, &exclude) else {
                 break;
             };
-            match dial::udp(&link.egress_info(), v6) {
-                Ok(socket) => return Ok((Lease::new(link, Proto::Udp), socket)),
+            let (epoch, info) = link.egress_snapshot();
+            match dial::udp(&info, v6) {
+                Ok(socket) => {
+                    let lease = Lease::new(link.clone(), Proto::Udp, epoch);
+                    match opened_on_path(&link, epoch, lease, socket) {
+                        Ok(bound) => return Ok(bound),
+                        Err(err) => {
+                            log::debug!("udp {dest} via {}: {err}", link.id);
+                            last_err = err;
+                        }
+                    }
+                }
                 Err(err) => {
                     link.stats.failed.fetch_add(1, Ordering::Relaxed);
                     last_err = err;
@@ -217,6 +244,16 @@ impl Router {
         }
         Err(last_err)
     }
+}
+
+fn opened_on_path<T>(link: &Link, epoch: u64, lease: Lease, socket: T) -> io::Result<(Lease, T)> {
+    if link.epoch() != epoch {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "the network's path changed while connecting",
+        ));
+    }
+    Ok((lease, socket))
 }
 
 fn no_link() -> io::Error {
@@ -277,7 +314,11 @@ mod tests {
         let r = router(vec![link("a", true, false), link("b", true, false)], policy);
         let mut leases = Vec::new();
         for _ in 0..9 {
-            leases.push(Lease::new(r.choose(false, None, &[]).unwrap(), Proto::Tcp));
+            leases.push(Lease::new(
+                r.choose(false, None, &[]).unwrap(),
+                Proto::Tcp,
+                0,
+            ));
         }
         let on_a = leases.iter().filter(|l| l.link.id == "a").count();
         assert_eq!(on_a, 6);
@@ -286,7 +327,7 @@ mod tests {
     #[test]
     fn leases_release_their_slot() {
         let a = link("a", true, false);
-        let lease = Lease::new(a.clone(), Proto::Udp);
+        let lease = Lease::new(a.clone(), Proto::Udp, a.epoch());
         assert_eq!(a.stats.udp_active.load(Ordering::Relaxed), 1);
         drop(lease);
         assert_eq!(a.stats.udp_active.load(Ordering::Relaxed), 0);
@@ -372,7 +413,8 @@ mod tests {
         };
         let r = router(vec![link("a", true, false), link("b", true, false)], policy);
         let first = chosen(&r, Some("bank.example")).unwrap();
-        let _busy = Lease::new(r.links.get(&first).unwrap(), Proto::Tcp);
+        let busy_link = r.links.get(&first).unwrap();
+        let _busy = Lease::new(busy_link.clone(), Proto::Tcp, busy_link.epoch());
         for _ in 0..5 {
             assert_eq!(
                 chosen(&r, Some("bank.example")).as_deref(),
@@ -405,7 +447,7 @@ mod tests {
             Policy::default(),
         );
         let first = r.choose(false, Some("site"), &[]).unwrap();
-        let _busy = Lease::new(first.clone(), Proto::Tcp);
+        let _busy = Lease::new(first.clone(), Proto::Tcp, first.epoch());
         assert_ne!(r.choose(false, Some("site"), &[]).unwrap().id, first.id);
     }
 
@@ -458,6 +500,23 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_opened_across_a_path_change_is_refused() {
+        let a = link("a", true, false);
+        let (epoch, _) = a.egress_snapshot();
+        let lease = Lease::new(a.clone(), Proto::Tcp, epoch);
+        a.set_egress(Egress::Blocked);
+        let err = opened_on_path(&a, epoch, lease, ())
+            .err()
+            .expect("a dial across a path change must be refused");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(a.stats.failed.load(Ordering::Relaxed), 0);
+
+        let (epoch, _) = a.egress_snapshot();
+        let lease = Lease::new(a.clone(), Proto::Tcp, epoch);
+        assert!(opened_on_path(&a, epoch, lease, ()).is_ok());
+    }
+
+    #[test]
     fn dns_only_uses_tunnels() {
         let r = router(
             vec![link("a", true, false), link("b", true, false)],
@@ -466,7 +525,9 @@ mod tests {
         r.links.set_egress_policy(dns_policy(true));
         let b = r.links.get("b").unwrap();
         b.set_egress(tunnel_egress());
-        let leases: Vec<Lease> = (0..10).map(|_| Lease::new(b.clone(), Proto::Udp)).collect();
+        let leases: Vec<Lease> = (0..10)
+            .map(|_| Lease::new(b.clone(), Proto::Udp, b.epoch()))
+            .collect();
         let dns: SocketAddr = "8.8.8.8:53".parse().unwrap();
         let https: SocketAddr = "1.1.1.1:443".parse().unwrap();
         for _ in 0..5 {
@@ -498,7 +559,7 @@ mod tests {
         r.links.set_egress_policy(dns_policy(true));
         let b = r.links.get("b").unwrap();
         b.set_egress(tunnel_egress());
-        let _busy = Lease::new(b.clone(), Proto::Udp);
+        let _busy = Lease::new(b.clone(), Proto::Udp, b.epoch());
         let dns: SocketAddr = "8.8.8.8:53".parse().unwrap();
         let https: SocketAddr = "1.1.1.1:443".parse().unwrap();
         assert_eq!(r.choose_dest(https, Some("site"), &[]).unwrap().id, "a");

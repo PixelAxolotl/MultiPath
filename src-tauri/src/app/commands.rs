@@ -76,7 +76,7 @@ pub fn set_link_enabled(app: AppHandle, id: String, enabled: bool) -> Result<Sta
         // Switching a network off moves its traffic too: apps reconnect,
         // and their new connections go elsewhere.
         if let Some(flows) = app.state::<AppState>().flows.read().unwrap().as_ref() {
-            flows.abort_on_link(&id);
+            flows.abort_lost(&id, None);
         }
     }
     Ok(status)

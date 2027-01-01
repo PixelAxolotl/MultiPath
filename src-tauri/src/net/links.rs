@@ -139,10 +139,16 @@ pub struct Rates {
     pub history: VecDeque<(u64, u64)>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Path {
+    egress: Egress,
+    epoch: u64,
+}
+
 pub struct Link {
     pub id: String,
     pub info: RwLock<LinkInfo>,
-    egress: RwLock<Egress>,
+    path: RwLock<Path>,
     vpn_error: Mutex<Option<String>>,
     pub stats: LinkStats,
     pub health: Mutex<Health>,
@@ -155,7 +161,10 @@ impl Link {
         Link {
             id,
             info: RwLock::new(info),
-            egress: RwLock::new(Egress::Direct),
+            path: RwLock::new(Path {
+                egress: Egress::Direct,
+                epoch: 0,
+            }),
             vpn_error: Mutex::new(None),
             stats: LinkStats::default(),
             health: Mutex::new(Health::unknown()),
@@ -212,14 +221,59 @@ impl Link {
     }
 
     pub fn egress(&self) -> Egress {
-        *self.egress.read().unwrap()
+        self.path.read().unwrap().egress
+    }
+
+    /// Grows each time the egress is set to something different, and on
+    /// every policy change.
+    pub fn epoch(&self) -> u64 {
+        self.path.read().unwrap().epoch
+    }
+
+    /// The epoch and what to dial with, read together.
+    pub fn egress_snapshot(&self) -> (u64, LinkInfo) {
+        let path = self.path.read().unwrap();
+        let info = self.info();
+        (path.epoch, Self::dial_info(info, path.egress))
     }
 
     /// Sets how this link sends traffic. A new path deserves a fresh health
     /// verdict.
     pub fn set_egress(&self, egress: Egress) {
-        *self.egress.write().unwrap() = egress;
+        let mut path = self.path.write().unwrap();
+        if path.egress != egress {
+            path.egress = egress;
+            path.epoch += 1;
+        }
+        drop(path);
         *self.health.lock().unwrap() = Health::unknown();
+    }
+
+    /// A policy change invalidates every flow, even if the egress is the same.
+    fn set_policy_egress(&self, egress: Egress) {
+        let mut path = self.path.write().unwrap();
+        path.egress = egress;
+        path.epoch += 1;
+        drop(path);
+        *self.health.lock().unwrap() = Health::unknown();
+    }
+
+    /// Sets the egress only if the epoch is still `epoch`; returns the new epoch.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn set_egress_if(&self, epoch: u64, egress: Egress) -> Option<u64> {
+        let mut path = self.path.write().unwrap();
+        if path.epoch != epoch {
+            return None;
+        }
+        if path.egress == egress {
+            return Some(path.epoch);
+        }
+        path.egress = egress;
+        path.epoch += 1;
+        let next = path.epoch;
+        drop(path);
+        *self.health.lock().unwrap() = Health::unknown();
+        Some(next)
     }
 
     /// Why this link's tunnel isn't up, for the popup.
@@ -235,8 +289,13 @@ impl Link {
     /// What flows and probes bind to and leave through; `info()` stays the
     /// real card for status and for the tunnel's own encrypted socket.
     pub fn egress_info(&self) -> LinkInfo {
+        let path = self.path.read().unwrap();
         let info = self.info();
-        match self.egress() {
+        Self::dial_info(info, path.egress)
+    }
+
+    fn dial_info(info: LinkInfo, egress: Egress) -> LinkInfo {
+        match egress {
             Egress::Direct => info,
             Egress::Tunnel { if_index, ipv4 } => LinkInfo {
                 if_index,
@@ -501,7 +560,7 @@ impl Links {
         let mut list = self.list.write().unwrap();
         for link in &list.links {
             let egress = policy.egress_for(&link.info().name);
-            link.set_egress(egress);
+            link.set_policy_egress(egress);
             link.set_vpn_error(None);
         }
         list.policy = policy;
@@ -671,6 +730,45 @@ mod tests {
         assert_eq!(h.state, HealthState::Unknown);
         assert!(h.latency_ms.is_none());
         assert!(!h.ipv6_ok);
+    }
+
+    #[test]
+    fn epoch_grows_only_when_the_path_changes() {
+        let link = Link::new("wifi".into(), test_info());
+        let start = link.epoch();
+        link.set_egress(Egress::Direct);
+        assert_eq!(link.epoch(), start);
+        link.set_egress(Egress::Blocked);
+        let blocked = link.epoch();
+        assert!(blocked > start);
+        link.set_egress(Egress::Blocked);
+        assert_eq!(link.epoch(), blocked);
+
+        let existing = Arc::new(Link::new("wifi".into(), test_info()));
+        let before = existing.epoch();
+        let links = Links::from_list(vec![existing.clone()]);
+        links.set_egress_policy(EgressPolicy::default());
+        assert!(existing.epoch() > before);
+    }
+
+    #[test]
+    fn set_egress_if_refuses_an_old_epoch() {
+        let link = Link::new("wifi".into(), test_info());
+        let (epoch, _) = link.egress_snapshot();
+        let blocked = link
+            .set_egress_if(epoch, Egress::Blocked)
+            .expect("current epoch is accepted");
+        assert!(blocked > epoch);
+        assert_eq!(link.egress(), Egress::Blocked);
+        assert_eq!(link.epoch(), blocked);
+        let (snap_epoch, info) = link.egress_snapshot();
+        assert_eq!(snap_epoch, blocked);
+        assert!(info.ipv4.is_none());
+
+        assert_eq!(link.set_egress_if(epoch, Egress::Direct), None);
+        assert_eq!(link.egress(), Egress::Blocked);
+        assert_eq!(link.epoch(), blocked);
+        assert_eq!(link.set_egress_if(blocked, Egress::Blocked), Some(blocked));
     }
 
     #[test]
