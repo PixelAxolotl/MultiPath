@@ -35,7 +35,7 @@ async fn restart(tunn: &mut Tunn, socket: &UdpSocket, buf: &mut [u8]) {
 
 /// Pumps packets between the adapter channels and the connected peer socket until
 /// `stop` is set or its sender is dropped, or either adapter channel is closed.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub async fn run(
     tunn: Tunn,
     socket: UdpSocket,

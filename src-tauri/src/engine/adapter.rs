@@ -421,7 +421,8 @@ impl AsyncRead for StackPort {
         loop {
             match this.receiver.poll_recv(cx) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                // ipstack retries an end of file at once, without pausing.
+                Poll::Ready(None) => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
                 Poll::Ready(Some(packet)) => {
                     if packet.is_empty() || packet.len() > buf.remaining() {
                         continue;
@@ -443,10 +444,11 @@ impl AsyncWrite for StackPort {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        match self.get_mut().adapter.writer.write(buf) {
-            Ok(()) => Poll::Ready(Ok(buf.len())),
-            Err(err) => Poll::Ready(Err(err)),
+        // ipstack ends on a write error, so a full queue only loses this packet.
+        if let Err(err) = self.get_mut().adapter.writer.write(buf) {
+            log::debug!("shared adapter write failed: {err}");
         }
+        Poll::Ready(Ok(buf.len()))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -635,6 +637,8 @@ mod tests {
     use tokio::sync::mpsc;
 
     const IF_INDEX: u32 = 42;
+    /// The fake device refuses this packet, as Wintun does when its queue is full.
+    const FULL_QUEUE: &[u8] = b"full";
     const EXTERNAL: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 7);
 
     fn packet_from(source: Ipv4Addr) -> Vec<u8> {
@@ -704,6 +708,9 @@ mod tests {
 
     impl DeviceWriter for FakeWriter {
         fn write(&self, packet: &[u8]) -> io::Result<()> {
+            if packet == FULL_QUEUE {
+                return Err(io::Error::other("the queue is full"));
+            }
             self.sent.lock().unwrap().push(packet.to_vec());
             Ok(())
         }
@@ -1012,11 +1019,21 @@ mod tests {
         assert_eq!(&fake.sent.lock().unwrap()[..], &[write_packet]);
 
         drop(fake);
-        let n = tokio::time::timeout(Duration::from_millis(100), stack.read(&mut buf))
+        // The packet stack spins on an end of file, but ignores an error.
+        tokio::time::timeout(Duration::from_millis(100), stack.read(&mut buf))
             .await
             .expect("stack port did not end")
-            .unwrap();
-        assert_eq!(n, 0);
+            .unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn a_refused_packet_doesnt_end_the_stack() {
+        let fake = fake_adapter();
+        let mut stack = fake.adapter.attach_stack();
+        stack.write_all(FULL_QUEUE).await.unwrap();
+        let packet = packet_from(Ipv4Addr::new(4, 4, 4, 4));
+        stack.write_all(&packet).await.unwrap();
+        assert_eq!(&fake.sent.lock().unwrap()[..], &[packet]);
     }
 
     #[tokio::test]
