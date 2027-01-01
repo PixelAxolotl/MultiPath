@@ -134,10 +134,11 @@ impl Settings {
             None => Err(format!("Unknown network: {id}")),
             Some((_, true)) => Err("That network is connected".into()),
             Some((_, false)) => {
-                self.vpn_networks.retain(|saved| saved != id);
                 if !self.vpn_hidden_networks.iter().any(|saved| saved == id) {
                     self.vpn_hidden_networks.push(id.to_owned());
                 }
+                // Every other network gets a saved place, so this one returns last.
+                self.vpn_networks = self.vpn_networks_visible(links);
                 Ok(())
             }
         }
@@ -257,6 +258,14 @@ mod tests {
         );
         assert_eq!(settings.vpn_networks, ["b"]);
         assert_eq!(settings.vpn_hidden_networks, ["a"]);
+    }
+
+    #[test]
+    fn a_hidden_network_comes_back_last_without_a_saved_order() {
+        let mut settings = Settings::default();
+        let links = |here| vec![("x".to_owned(), here), ("a".to_owned(), true)];
+        settings.hide_vpn_network("x", &links(false)).unwrap();
+        assert_eq!(settings.vpn_networks_visible(&links(true)), ["a", "x"]);
     }
 
     #[test]

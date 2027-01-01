@@ -392,9 +392,10 @@ async fn hide_vpn_network_impl(app: &AppHandle, id: String) -> Result<Status, St
         .iter()
         .map(|link| (link.id.clone(), link.info().present))
         .collect();
-    // An absent network has no tunnel, so this never touches the engine.
     state.settings().hide_vpn_network(&id, &links)?;
     state.update_settings_if(|s| s.hide_vpn_network(&id, &links).is_ok());
+    // A running VPN must use the new order when this network returns.
+    apply_vpn(app, &state).await?;
     Ok(current(app))
 }
 
