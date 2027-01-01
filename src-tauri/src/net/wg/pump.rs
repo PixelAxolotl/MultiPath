@@ -9,6 +9,8 @@ use tokio::{
     time,
 };
 
+use super::translate::Translator;
+
 // Sized for the largest UDP datagram plus WireGuard's 32-byte overhead; a handshake
 // initiation (148 bytes) fits comfortably too.
 const BUF: usize = 65_535 + 32;
@@ -33,12 +35,45 @@ async fn restart(tunn: &mut Tunn, socket: &UdpSocket, buf: &mut [u8]) {
 
 /// Pumps packets between the adapter channels and the connected peer socket until
 /// `stop` is set or its sender is dropped, or either adapter channel is closed.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn run(
+    tunn: Tunn,
+    socket: UdpSocket,
+    from_adapter: mpsc::Receiver<Vec<u8>>,
+    to_adapter: mpsc::Sender<Vec<u8>>,
+    stop: watch::Receiver<bool>,
+) {
+    run_inner(tunn, socket, from_adapter, to_adapter, stop, None).await;
+}
+
+/// Same as [`run`], translating every packet between the port's internal
+/// address and the VPN config's own address.
+pub async fn run_translated(
+    tunn: Tunn,
+    socket: UdpSocket,
+    from_adapter: mpsc::Receiver<Vec<u8>>,
+    to_adapter: mpsc::Sender<Vec<u8>>,
+    translator: Translator,
+    stop: watch::Receiver<bool>,
+) {
+    run_inner(
+        tunn,
+        socket,
+        from_adapter,
+        to_adapter,
+        stop,
+        Some(translator),
+    )
+    .await;
+}
+
+async fn run_inner(
     mut tunn: Tunn,
     socket: UdpSocket,
     mut from_adapter: mpsc::Receiver<Vec<u8>>,
     to_adapter: mpsc::Sender<Vec<u8>>,
     mut stop: watch::Receiver<bool>,
+    translator: Option<Translator>,
 ) {
     let mut in_buf = vec![0u8; BUF];
     let mut out_buf = vec![0u8; BUF];
@@ -56,14 +91,21 @@ pub async fn run(
             }
             packet = from_adapter.recv() => {
                 let Some(packet) = packet else { break 'outer };
-                // encapsulate panics on a too-small dst, so oversized packets are dropped.
-                if packet.len() + 32 > out_buf.len() {
-                    log::debug!("wireguard dropping oversized packet from adapter");
-                } else {
+                let packets = match &translator {
+                    Some(translator) => translator.outgoing(packet),
+                    None => vec![packet],
+                };
+                for packet in packets {
+                    // encapsulate panics on a too-small dst, so oversized packets are dropped.
+                    if packet.len() + 32 > out_buf.len() {
+                        log::debug!("wireguard dropping oversized packet from adapter");
+                        continue;
+                    }
                     match tunn.encapsulate(&packet, &mut out_buf) {
                         TunnResult::WriteToNetwork(bytes) => send_net(&socket, bytes).await,
                         TunnResult::Err(WireGuardError::ConnectionExpired) => {
-                            restart(&mut tunn, &socket, &mut out_buf).await
+                            restart(&mut tunn, &socket, &mut out_buf).await;
+                            break;
                         }
                         TunnResult::Err(err) => {
                             log::debug!("wireguard encapsulate failed: {err:?}")
@@ -88,9 +130,18 @@ pub async fn run(
                                     result = tunn.decapsulate(None, &[], &mut out_buf);
                                 }
                                 TunnResult::WriteToTunnelV4(bytes, _) => {
+                                    let packet = match &translator {
+                                        Some(translator) => {
+                                            match translator.incoming(bytes.to_vec()) {
+                                                Some(packet) => packet,
+                                                None => break,
+                                            }
+                                        }
+                                        None => bytes.to_vec(),
+                                    };
                                     // A full channel drops the packet like a real link would;
                                     // a closed one means nobody is reading any more.
-                                    match to_adapter.try_send(bytes.to_vec()) {
+                                    match to_adapter.try_send(packet) {
                                         Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
                                         Err(mpsc::error::TrySendError::Closed(_)) => {
                                             break 'outer
@@ -211,6 +262,60 @@ mod tests {
             .expect("packet within 5s")
             .expect("channel open");
         assert_eq!(got, packet);
+
+        handle_a.abort();
+        handle_b.abort();
+    }
+
+    #[tokio::test]
+    async fn a_packet_is_translated_across_the_tunnel() {
+        use super::super::translate::Translator;
+        use std::net::Ipv4Addr;
+
+        let internal = Ipv4Addr::new(10, 77, 1, 2);
+        let external = Ipv4Addr::new(198, 51, 100, 7);
+        let remote = Ipv4Addr::new(203, 0, 113, 9);
+        let (tun_a, tun_b) = pair();
+        let (sock_a, sock_b) = connected_sockets().await;
+        let (from_a, mut to_a) = (mpsc::channel(4), mpsc::channel(4));
+        let (from_b, mut to_b) = (mpsc::channel(4), mpsc::channel(4));
+        let (_stop_a_tx, stop_a) = watch::channel(false);
+        let (_stop_b_tx, stop_b) = watch::channel(false);
+        let handle_a = tokio::spawn(super::run_translated(
+            tun_a,
+            sock_a,
+            from_a.1,
+            to_a.0,
+            Translator::new(internal, external, 1280),
+            stop_a,
+        ));
+        let handle_b = tokio::spawn(run(tun_b, sock_b, from_b.1, to_b.0, stop_b));
+
+        let builder =
+            etherparse::PacketBuilder::ipv4(internal.octets(), remote.octets(), 64).udp(50000, 443);
+        let mut outbound = Vec::new();
+        builder.write(&mut outbound, b"hello").unwrap();
+        let expected_out = Translator::new(internal, external, 1280).outgoing(outbound.clone());
+        from_a.0.send(outbound).await.unwrap();
+        let got = timeout(Duration::from_secs(5), to_b.1.recv())
+            .await
+            .expect("outbound packet within 5s")
+            .unwrap();
+        assert_eq!(got, expected_out[0]);
+
+        let builder =
+            etherparse::PacketBuilder::ipv4(remote.octets(), external.octets(), 64).udp(443, 50000);
+        let mut inbound = Vec::new();
+        builder.write(&mut inbound, b"reply").unwrap();
+        let expected_in = Translator::new(internal, external, 1280)
+            .incoming(inbound.clone())
+            .unwrap();
+        from_b.0.send(inbound).await.unwrap();
+        let got = timeout(Duration::from_secs(5), to_a.1.recv())
+            .await
+            .expect("inbound packet within 5s")
+            .unwrap();
+        assert_eq!(got, expected_in);
 
         handle_a.abort();
         handle_b.abort();

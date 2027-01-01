@@ -249,10 +249,23 @@ impl AppState {
                 return Err(message);
             }
         };
+        #[cfg(windows)]
+        let adapter = match crate::engine::SharedAdapter::open().await {
+            Ok(adapter) => adapter,
+            Err(err) => {
+                self.busy.store(false, Ordering::Relaxed);
+                log::error!("could not open the adapter: {err}");
+                let message = format!("Couldn't turn on: {err}");
+                *self.error.lock().unwrap() = Some(message.clone());
+                return Err(message);
+            }
+        };
         let config = EngineConfig {
             dns: settings.dns.clone(),
             #[cfg(windows)]
             vpn,
+            #[cfg(windows)]
+            adapter,
         };
         let started = Engine::start(config, self.links.clone(), self.router.clone()).await;
         self.busy.store(false, Ordering::Relaxed);

@@ -5,22 +5,20 @@
 
 use std::io;
 use std::ptr;
-use std::sync::{Mutex, PoisonError};
 
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{HANDLE, NO_ERROR};
 use windows_sys::Win32::NetworkManagement::IpHelper::ConvertInterfaceIndexToLuid;
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
-    FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterDeleteById0, FwpmSubLayerAdd0,
-    FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0, FWPM_ACTION0,
-    FWPM_CONDITION_FLAGS, FWPM_CONDITION_IP_LOCAL_INTERFACE, FWPM_CONDITION_IP_PROTOCOL,
-    FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
-    FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_SESSION0,
-    FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0, FWP_ACTION_BLOCK, FWP_ACTION_PERMIT,
-    FWP_ACTION_TYPE, FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0,
-    FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_ALL_SET, FWP_MATCH_TYPE, FWP_UINT16, FWP_UINT32, FWP_UINT64,
-    FWP_UINT8, FWP_VALUE0, FWP_VALUE0_0,
+    FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmSubLayerAdd0, FwpmTransactionAbort0,
+    FwpmTransactionBegin0, FwpmTransactionCommit0, FWPM_ACTION0, FWPM_CONDITION_FLAGS,
+    FWPM_CONDITION_IP_LOCAL_INTERFACE, FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_PORT,
+    FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER_CONDITION0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+    FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0,
+    FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_ACTION_TYPE, FWP_CONDITION_FLAG_IS_LOOPBACK,
+    FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0, FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_ALL_SET,
+    FWP_MATCH_TYPE, FWP_UINT16, FWP_UINT32, FWP_UINT64, FWP_UINT8, FWP_VALUE0, FWP_VALUE0_0,
 };
 use windows_sys::Win32::Networking::WinSock::{IPPROTO_TCP, IPPROTO_UDP};
 use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
@@ -35,14 +33,6 @@ const DNS_PORT: u16 = 53;
 /// passed to [`DnsGuard::permit`], until dropped.
 pub struct DnsGuard {
     engine: HANDLE,
-    /// A WFP session allows one transaction at a time, and the MultiPath
-    /// adapter and the tunnels are permitted from different tasks.
-    changing: Mutex<()>,
-}
-
-/// Filters that allow DNS through one interface; pass back to `revoke`.
-pub struct DnsPermit {
-    filters: Vec<u64>,
 }
 
 // The WFP engine handle may be used and closed from any thread.
@@ -68,59 +58,39 @@ impl DnsGuard {
             },
             "opening the WFP engine",
         )?;
-        let guard = DnsGuard {
-            engine,
-            changing: Mutex::new(()),
-        };
+        let guard = DnsGuard { engine };
         guard.install_blocks()?;
         Ok(guard)
     }
 
     /// Allows DNS to leave through the interface with index `if_index`.
-    pub fn permit(&self, if_index: u32) -> io::Result<DnsPermit> {
+    pub fn permit(&self, if_index: u32) -> io::Result<()> {
         let mut net_luid = NET_LUID_LH::default();
         check(
             unsafe { ConvertInterfaceIndexToLuid(if_index, &mut net_luid) },
             &format!("converting interface {if_index} to a LUID"),
         )?;
         let mut luid = unsafe { net_luid.Value };
-        let filters = self.transaction(|| {
-            let mut filters = Vec::with_capacity(2);
+        self.transaction(|| {
             for (layer, family) in [
                 (FWPM_LAYER_ALE_AUTH_CONNECT_V4, "IPv4"),
                 (FWPM_LAYER_ALE_AUTH_CONNECT_V6, "IPv6"),
             ] {
                 let mut conditions = dns_conditions();
                 conditions.push(interface_condition(&mut luid));
-                filters.push(self.add_filter(
+                self.add_filter(
                     layer,
                     PERMIT_WEIGHT,
                     FWP_ACTION_PERMIT,
                     &mut conditions,
                     &format!("adding the {family} DNS permit filter for interface {if_index}"),
-                )?);
+                )?;
             }
-            Ok(filters)
-        })?;
-        Ok(DnsPermit { filters })
-    }
-
-    /// Removes the filters a permit added.
-    pub fn revoke(&self, permit: DnsPermit) {
-        let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
-        for id in permit.filters {
-            let code = unsafe { FwpmFilterDeleteById0(self.engine, id) };
-            if code != NO_ERROR {
-                log::warn!(
-                    "revoking DNS permit filter {id} failed: {}",
-                    io::Error::from_raw_os_error(code as i32)
-                );
-            }
-        }
+            Ok(())
+        })
     }
 
     fn transaction<T>(&self, work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-        let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
         transaction(self.engine, work)
     }
 

@@ -400,13 +400,6 @@ fn discover() -> Vec<(String, LinkInfo)> {
     netdev::get_interfaces()
         .into_iter()
         .filter(|i| !i.is_loopback() && !engine::is_tun(i))
-        .filter(|i| {
-            !i.name.starts_with(engine::VPN_TUN_PREFIX)
-                && !i
-                    .friendly_name
-                    .as_deref()
-                    .is_some_and(|name| name.starts_with(engine::VPN_TUN_PREFIX))
-        })
         // macOS lists VPN tunnels (Tailscale's among them), AirDrop and
         // bridges next to its ports, with gateways of their own; only the
         // ports are networks.

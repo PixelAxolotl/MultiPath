@@ -4,6 +4,8 @@
 //! The engine owns the adapter, the capture routes and the relays. Keeping
 //! the link list fresh and probing health is the caller's job.
 
+#[cfg(windows)]
+mod adapter;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod assign;
 mod flows;
@@ -28,9 +30,11 @@ use std::time::Duration;
 use ipstack::{IpStack, IpStackConfig, IpStackStream, TcpConfig};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 use tun::AbstractDevice;
 
+#[cfg(windows)]
+pub use adapter::SharedAdapter;
 pub use assign::ordered;
 pub use flows::{Flow, Flows};
 #[cfg(target_os = "macos")]
@@ -52,8 +56,6 @@ use flows::FlowGuard;
 /// Name of the virtual adapter MultiPath creates. macOS names every utun
 /// itself (`utunN`), so there the adapter is known by its address.
 pub const TUN_NAME: &str = "MultiPath";
-/// Adapters created for per-network VPN tunnels; never links themselves.
-pub const VPN_TUN_PREFIX: &str = "MultiPath-WG";
 pub const TUN_V4: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 1);
 /// A unique local address, so IPv6 can be captured too.
 pub const TUN_V6: Ipv6Addr = Ipv6Addr::new(0xfd77, 0x6d70, 0, 0, 0, 0, 0, 1);
@@ -86,6 +88,8 @@ pub struct EngineConfig {
     /// VPN configs and order; VPN mode is on when configs are non-empty.
     #[cfg(windows)]
     pub vpn: Option<VpnConfig>,
+    #[cfg(windows)]
+    pub adapter: Arc<SharedAdapter>,
 }
 
 pub struct Engine {
@@ -95,6 +99,12 @@ pub struct Engine {
     /// The routes and DNS, held by the privileged helper or by this process.
     #[cfg(target_os = "macos")]
     tunnel: privileged::Tunnel,
+    #[cfg(windows)]
+    adapter: Arc<SharedAdapter>,
+    #[cfg(windows)]
+    ipv6_address: crate::sys::Address,
+    #[cfg(windows)]
+    adapter_dns: crate::sys::AdapterDns,
     #[cfg(windows)]
     prefer_ipv4: Option<PreferIpv4>,
     #[cfg(windows)]
@@ -106,78 +116,34 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Creates the adapter and starts capturing. Needs administrator rights.
+    /// Starts capturing. Needs administrator rights.
     pub async fn start(
         config: EngineConfig,
         links: Arc<Links>,
         router: Arc<Router>,
     ) -> io::Result<Engine> {
-        // Fail closed before any adapter exists: links stay blocked until
-        // the manager gives them a path.
         #[cfg(windows)]
-        let vpn = start_vpn(config.vpn, &links, &router).await?;
-        #[cfg(not(target_os = "macos"))]
-        let (device, routes) = open_adapter(config.dns).await?;
-        #[cfg(target_os = "macos")]
-        let (device, tunnel) = privileged::open(config.dns).await?;
-
-        #[cfg(windows)]
-        if let Some(vpn) = &vpn {
-            let if_index = device.tun_index().map_err(io::Error::other)? as u32;
-            vpn.permit_dns(if_index).map_err(|err| {
-                io::Error::other(format!(
-                    "could not allow DNS through the MultiPath adapter: {err}"
-                ))
-            })?;
+        {
+            start_windows(config, links, router).await
         }
-
-        // Sites with both families are reached over IPv4, which every
-        // network has, so their connections can be spread across all of them.
-        // glibc already does this on Linux, and so does macOS: the adapter's
-        // unique local address doesn't share a label with global IPv6
-        // (RFC 6724, rule 5).
-        #[cfg(windows)]
-        let prefer_ipv4 = PreferIpv4::apply()
-            .inspect_err(|err| log::warn!("couldn't make IPv4 preferred: {err}"))
-            .ok();
-        #[cfg(target_os = "linux")]
-        let loose_rp_filter = LooseRpFilter::apply()
-            .inspect_err(|err| log::warn!("couldn't loosen reverse-path filtering: {err}"))
-            .ok();
-
-        let stack = IpStack::new(stack_config(), gate::Gate::new(device, router.clone()));
-        let flows = Arc::new(Flows::default());
-        let (stop, stopped) = watch::channel(false);
-        let tasks = vec![
-            tokio::spawn(accept(stack, router, flows.clone(), stopped.clone())),
-            tokio::spawn(close_flows_on_lost_links(links, flows.clone(), stopped)),
-        ];
-        log::info!("engine started");
-        Ok(Engine {
-            flows,
-            #[cfg(not(target_os = "macos"))]
-            routes,
-            #[cfg(target_os = "macos")]
-            tunnel,
-            #[cfg(windows)]
-            prefer_ipv4,
-            #[cfg(windows)]
-            vpn,
-            #[cfg(target_os = "linux")]
-            loose_rp_filter,
-            stop,
-            tasks,
-        })
+        #[cfg(not(windows))]
+        {
+            start_unix(config, links, router).await
+        }
     }
 
-    /// False once the packet stack or the VPN manager has stopped by itself.
+    /// False once the packet stack, VPN manager or adapter reader has stopped.
     pub fn is_running(&self) -> bool {
         let stack_running = self.tasks.iter().all(|t| !t.is_finished());
         #[cfg(windows)]
         let vpn_running = self.vpn.as_ref().is_none_or(vpn::Vpn::is_running);
+        #[cfg(windows)]
+        let adapter_running = self.adapter.is_running();
         #[cfg(not(windows))]
         let vpn_running = true;
-        stack_running && vpn_running
+        #[cfg(not(windows))]
+        let adapter_running = true;
+        stack_running && vpn_running && adapter_running
     }
 
     /// Applied by the app when the VPN list changes while running.
@@ -193,6 +159,11 @@ impl Engine {
         // Routes first, so traffic goes straight back to the real networks.
         #[cfg(not(target_os = "macos"))]
         drop(self.routes);
+        #[cfg(windows)]
+        {
+            drop(self.ipv6_address);
+            drop(self.adapter_dns);
+        }
         #[cfg(target_os = "macos")]
         self.tunnel.close().await;
         #[cfg(windows)]
@@ -208,51 +179,143 @@ impl Engine {
         if let Some(vpn) = self.vpn {
             vpn.stop().await;
         }
+        #[cfg(windows)]
+        drop(self.adapter);
         log::info!("engine stopped");
     }
 }
 
-/// VPN mode is on when there is at least one config in the list.
+#[cfg(not(windows))]
+async fn start_unix(
+    config: EngineConfig,
+    links: Arc<Links>,
+    router: Arc<Router>,
+) -> io::Result<Engine> {
+    #[cfg(not(target_os = "macos"))]
+    let (device, routes) = open_adapter(config.dns).await?;
+    #[cfg(target_os = "macos")]
+    let (device, tunnel) = privileged::open(config.dns).await?;
+
+    // glibc already does this on Linux, and so does macOS: the adapter's
+    // unique local address doesn't share a label with global IPv6
+    // (RFC 6724, rule 5).
+    #[cfg(target_os = "linux")]
+    let loose_rp_filter = LooseRpFilter::apply()
+        .inspect_err(|err| log::warn!("couldn't loosen reverse-path filtering: {err}"))
+        .ok();
+
+    let stack = IpStack::new(stack_config(), gate::Gate::new(device, router.clone()));
+    let flows = Arc::new(Flows::default());
+    let (stop, stopped) = watch::channel(false);
+    let tasks = vec![
+        tokio::spawn(accept(stack, router, flows.clone(), stopped.clone())),
+        tokio::spawn(close_flows_on_lost_links(links, flows.clone(), stopped)),
+    ];
+    log::info!("engine started");
+    Ok(Engine {
+        flows,
+        #[cfg(not(target_os = "macos"))]
+        routes,
+        #[cfg(target_os = "macos")]
+        tunnel,
+        #[cfg(target_os = "linux")]
+        loose_rp_filter,
+        stop,
+        tasks,
+    })
+}
+
 #[cfg(windows)]
-async fn start_vpn(
-    config: Option<VpnConfig>,
-    links: &Arc<Links>,
-    router: &Arc<Router>,
-) -> io::Result<Option<vpn::Vpn>> {
-    let Some(config) = config else {
-        return Ok(None);
+async fn start_windows(
+    config: EngineConfig,
+    links: Arc<Links>,
+    router: Arc<Router>,
+) -> io::Result<Engine> {
+    let EngineConfig {
+        dns,
+        vpn: vpn_config,
+        adapter,
+    } = config;
+    // Fail closed first: links and DNS are blocked before any route exists,
+    // and the shared adapter is allowed through the DNS guard.
+    let mut vpn = match vpn_config {
+        Some(config) if !config.configs.is_empty() => {
+            log::info!("VPN mode on: {} config(s)", config.configs.len());
+            Some(vpn::Vpn::prepare(config, &links, adapter.if_index()).await?)
+        }
+        _ => None,
     };
-    if config.configs.is_empty() {
-        return Ok(None);
+
+    let ipv6_address = crate::sys::Address::add(adapter.if_index(), IpAddr::V6(TUN_V6), 64, false)?;
+    let adapter_dns = crate::sys::AdapterDns::set(adapter.if_index(), &dns)?;
+    // Sites with both families are reached over IPv4, which every network has,
+    // so their connections can be spread across all of them.
+    let prefer_ipv4 = PreferIpv4::apply()
+        .inspect_err(|err| log::warn!("couldn't make IPv4 preferred: {err}"))
+        .ok();
+
+    let stack_port = adapter.attach_stack();
+    let stack = IpStack::new(stack_config(), gate::Gate::new(stack_port, router.clone()));
+    let flows = Arc::new(Flows::default());
+    let (stop, stopped) = watch::channel(false);
+    let tasks = vec![
+        tokio::spawn(accept(
+            stack,
+            router.clone(),
+            flows.clone(),
+            stopped.clone(),
+        )),
+        tokio::spawn(close_flows_on_lost_links(
+            links.clone(),
+            flows.clone(),
+            stopped,
+        )),
+    ];
+
+    let routes = match capture_routes()
+        .map(|(prefix, len)| Route::add(adapter.if_index(), prefix, len))
+        .collect::<io::Result<Vec<_>>>()
+    {
+        Ok(routes) => routes,
+        Err(err) => {
+            let _ = stop.send(true);
+            flows.abort_all();
+            for task in &tasks {
+                task.abort();
+            }
+            for task in tasks {
+                let _ = task.await;
+            }
+            return Err(err);
+        }
+    };
+
+    if let Some(vpn) = vpn.as_mut() {
+        vpn.start_real_manager(&router, adapter.clone());
     }
-    log::info!("VPN mode on: {} config(s)", config.configs.len());
-    Ok(Some(vpn::start(config, links, router).await?))
+    log::info!("engine started");
+    Ok(Engine {
+        flows,
+        routes,
+        adapter,
+        ipv6_address,
+        adapter_dns,
+        prefer_ipv4,
+        vpn,
+        stop,
+        tasks,
+    })
 }
 
 /// Creates the adapter, points its DNS at `dns` and adds the capture routes.
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 async fn open_adapter(dns: Vec<IpAddr>) -> io::Result<(tun::AsyncDevice, Vec<Route>)> {
-    #[cfg(windows)]
-    let wintun = wintun_path();
-    #[cfg(windows)]
-    if !wintun.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("{} is missing", wintun.display()),
-        ));
-    }
     clean_up_stale();
-
-    #[cfg(windows)]
-    let setup = move || create_adapter(&dns, wintun);
-    #[cfg(target_os = "linux")]
-    let setup = create_adapter;
-    let device = tokio::task::spawn_blocking(setup)
+    let device = tokio::task::spawn_blocking(create_adapter)
         .await
         .map_err(io::Error::other)??;
     let if_index = device.tun_index().map_err(io::Error::other)? as u32;
     let device = tun::AsyncDevice::new(device)?;
-    #[cfg(target_os = "linux")]
     if let Err(err) = sys::set_dns(if_index, &dns) {
         log::info!("DNS stays with the system resolver: {err}");
     }
@@ -278,6 +341,7 @@ fn wintun_path() -> PathBuf {
 /// otherwise it would go straight out of whichever network has an IPv6
 /// route, around MultiPath. Flows the router has no link for are refused.
 /// Needs administrator rights.
+#[cfg(not(windows))]
 fn add_capture(if_index: u32) -> io::Result<Vec<Route>> {
     crate::sys::add_unicast_address(if_index, IpAddr::V6(TUN_V6), 64)?;
     capture_routes()
@@ -322,21 +386,6 @@ fn tun_config() -> tun::Configuration {
         .mtu(MTU)
         .up();
     config
-}
-
-/// Wintun takes the adapter's DNS servers as it creates it.
-#[cfg(windows)]
-fn create_adapter(dns: &[IpAddr], wintun: PathBuf) -> io::Result<tun::Device> {
-    let mut config = tun_config();
-    config.metric(TUN_METRIC);
-    let dns = dns.to_vec();
-    config.platform_config(move |p| {
-        p.wintun_file(wintun.into_os_string());
-        if !dns.is_empty() {
-            p.dns_servers(&dns);
-        }
-    });
-    tun::create(&config).map_err(io::Error::other)
 }
 
 #[cfg(target_os = "linux")]

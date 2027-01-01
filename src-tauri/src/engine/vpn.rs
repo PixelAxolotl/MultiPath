@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -12,25 +12,19 @@ use std::time::{Duration, SystemTime};
 
 use boringtun::noise::Tunn;
 use boringtun::x25519::{PublicKey, StaticSecret};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
-use tun::AbstractDevice;
 
+use super::adapter::{SharedAdapter, TunnelGuard};
 use super::assign::{self, Inputs};
-use super::{wintun_path, VPN_TUN_PREFIX};
 use crate::net::dial;
 use crate::net::links::{Egress, EgressPolicy, HealthState, Link, LinkInfo, Links, VpnNote};
 use crate::net::router::Router;
 use crate::net::wg::config::{parse, WgConfig};
 use crate::net::wg::pump;
-use crate::sys::{DnsGuard, DnsPermit, Route};
+use crate::sys::DnsGuard;
 
-/// High enough that nothing routes through a tunnel unless pinned to it.
-const ROUTE_METRIC: u32 = 9000;
 const KEEPALIVE_S: u16 = 25;
-const CHANNEL_CAPACITY: usize = 1024;
-const PACKET_BUF: usize = 65_535;
-const NETMASK: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 255);
 /// A tunnel whose health is Down this long moves away from its config.
 const FAILOVER_AFTER: Duration = Duration::from_secs(20);
 /// A failed (network, config) pair is remembered this long.
@@ -105,7 +99,6 @@ type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 struct StartRequest {
     config: PoolConfig,
     info: LinkInfo,
-    adapter: String,
     index: u32,
 }
 
@@ -124,44 +117,51 @@ trait TunnelOps: Send + Sync + 'static {
 
 #[derive(Clone)]
 struct RealTunnels {
-    dns: Option<Arc<DnsGuard>>,
+    adapter: Option<Arc<SharedAdapter>>,
 }
 
 impl RealTunnels {
-    fn new(dns: Option<Arc<DnsGuard>>) -> RealTunnels {
-        RealTunnels { dns }
+    fn new(adapter: Arc<SharedAdapter>) -> RealTunnels {
+        RealTunnels {
+            adapter: Some(adapter),
+        }
+    }
+
+    #[cfg(test)]
+    fn without_adapter() -> RealTunnels {
+        RealTunnels { adapter: None }
     }
 }
 
 struct RealTunnel {
     stop: watch::Sender<bool>,
-    tasks: Vec<JoinHandle<()>>,
-    _route: Route,
-    permit: Option<DnsPermit>,
-    dns: Option<Arc<DnsGuard>>,
+    task: Option<JoinHandle<()>>,
+    guard: Option<TunnelGuard>,
 }
 
 impl RealTunnel {
     async fn stop(mut self) {
+        if let Some(guard) = self.guard.as_mut() {
+            guard.unregister();
+        }
         let _ = self.stop.send(true);
-        for task in self.tasks.drain(..) {
+        if let Some(task) = self.task.take() {
             let _ = task.await;
         }
-        if let (Some(dns), Some(permit)) = (self.dns.take(), self.permit.take()) {
-            dns.revoke(permit);
-        }
+        self.guard.take();
     }
 }
 
 impl Drop for RealTunnel {
     fn drop(&mut self) {
+        if let Some(guard) = self.guard.as_mut() {
+            guard.unregister();
+        }
         let _ = self.stop.send(true);
-        for task in self.tasks.drain(..) {
+        if let Some(task) = self.task.take() {
             task.abort();
         }
-        if let (Some(dns), Some(permit)) = (self.dns.take(), self.permit.take()) {
-            dns.revoke(permit);
-        }
+        self.guard.take();
     }
 }
 
@@ -169,8 +169,8 @@ impl TunnelOps for RealTunnels {
     type Handle = RealTunnel;
 
     fn start(&self, request: StartRequest) -> BoxFuture<'static, io::Result<Started<RealTunnel>>> {
-        let dns = self.dns.clone();
-        Box::pin(async move { start_real(request, dns).await })
+        let adapter = self.adapter.clone();
+        Box::pin(async move { start_real(request, adapter).await })
     }
 
     fn stop(&self, handle: RealTunnel) -> BoxFuture<'static, ()> {
@@ -180,50 +180,53 @@ impl TunnelOps for RealTunnels {
 
 async fn start_real(
     request: StartRequest,
-    dns: Option<Arc<DnsGuard>>,
+    adapter: Option<Arc<SharedAdapter>>,
 ) -> io::Result<Started<RealTunnel>> {
     let StartRequest {
         config: pool,
         info,
-        adapter,
         index,
     } = request;
     let wg = read_config(&pool.path)
         .map_err(|reason| io::Error::other(format!("Config error: {reason}")))?;
-    let ipv4 = wg.address;
+    let adapter = adapter.ok_or_else(|| io::Error::other("the shared adapter is not available"))?;
+    let external = wg.address;
+    let port = adapter.add_tunnel(external, wg.mtu).await?;
+    let (guard, internal, from_adapter, to_adapter, translator) = port.into_parts();
+    // The encrypted socket leaves through the real card, never the tunnel.
+    let socket = dial::udp(&info, false)?;
+    socket.connect(wg.endpoint).await?;
+    let tunn = Tunn::new(
+        StaticSecret::from(wg.private_key),
+        PublicKey::from(wg.peer_public_key),
+        wg.preshared_key,
+        Some(KEEPALIVE_S),
+        index,
+        None,
+    );
     let (stop, stop_rx) = watch::channel(false);
-    let (if_index, route, tasks) = tunnel(&info, wg, adapter, index, stop_rx).await?;
-    let permit = match &dns {
-        Some(guard) => match guard.permit(if_index) {
-            Ok(permit) => Some(permit),
-            Err(err) => {
-                for task in tasks {
-                    task.abort();
-                    let _ = task.await;
-                }
-                return Err(io::Error::other(format!(
-                    "Couldn't allow DNS through the tunnel: {err}"
-                )));
-            }
-        },
-        None => None,
-    };
+    let task = tokio::spawn(pump::run_translated(
+        tunn,
+        socket,
+        from_adapter,
+        to_adapter,
+        translator,
+        stop_rx,
+    ));
     Ok(Started {
-        if_index,
-        ipv4,
+        if_index: adapter.if_index(),
+        ipv4: internal,
         handle: RealTunnel {
             stop,
-            tasks,
-            _route: route,
-            permit,
-            dns,
+            task: Some(task),
+            guard: Some(guard),
         },
     })
 }
 
 pub struct Vpn {
     links: Option<Arc<Links>>,
-    dns: Option<Arc<DnsGuard>>,
+    dns: Option<DnsGuard>,
     stop: watch::Sender<bool>,
     config: watch::Sender<VpnConfig>,
     manager: Option<JoinHandle<()>>,
@@ -240,12 +243,34 @@ impl Vpn {
         }
     }
 
-    /// Allows DNS through the MultiPath adapter's interface.
-    pub fn permit_dns(&self, if_index: u32) -> io::Result<()> {
-        match &self.dns {
-            Some(dns) => dns.permit(if_index).map(|_| ()),
-            None => Ok(()),
-        }
+    /// Blocks links and DNS and allows DNS through the shared adapter. The
+    /// tunnel manager starts later, after the capture routes are in place.
+    pub(crate) async fn prepare(
+        config: VpnConfig,
+        links: &Arc<Links>,
+        adapter_if_index: u32,
+    ) -> io::Result<Vpn> {
+        prepare_managed(
+            config,
+            links,
+            || DnsGuard::block().map(Some),
+            |dns| dns.permit(adapter_if_index),
+        )
+        .await
+    }
+
+    pub(crate) fn start_real_manager(&mut self, router: &Arc<Router>, adapter: Arc<SharedAdapter>) {
+        self.start_manager(router, RealTunnels::new(adapter));
+    }
+
+    fn start_manager<O: TunnelOps>(&mut self, router: &Arc<Router>, ops: O) {
+        let Some(links) = self.links.clone() else {
+            return;
+        };
+        let stop = self.stop.subscribe();
+        let config_rx = self.config.subscribe();
+        let manager = Manager::new(links, router.clone(), ops, config_rx, stop);
+        self.manager = Some(tokio::spawn(manager.run()));
     }
 
     pub fn set_config(&self, config: VpnConfig) {
@@ -288,23 +313,11 @@ impl Drop for Vpn {
     }
 }
 
-pub async fn start(config: VpnConfig, links: &Arc<Links>, router: &Arc<Router>) -> io::Result<Vpn> {
-    start_managed(
-        config,
-        links,
-        router,
-        || DnsGuard::block().map(Some),
-        RealTunnels::new,
-    )
-    .await
-}
-
-async fn start_managed<O: TunnelOps>(
+async fn prepare_managed(
     config: VpnConfig,
     links: &Arc<Links>,
-    router: &Arc<Router>,
     block_dns: impl FnOnce() -> io::Result<Option<DnsGuard>>,
-    make_ops: impl FnOnce(Option<Arc<DnsGuard>>) -> O,
+    permit_dns: impl FnOnce(&DnsGuard) -> io::Result<()>,
 ) -> io::Result<Vpn> {
     links.set_egress_policy(EgressPolicy {
         default: Egress::Blocked,
@@ -312,21 +325,37 @@ async fn start_managed<O: TunnelOps>(
     });
     let mut vpn = Vpn::new(links, config);
     let guard = block_dns()
-        .map_err(|err| io::Error::new(err.kind(), format!("blocking DNS for VPN mode: {err}")))?
-        .map(Arc::new);
-    vpn.dns = guard.clone();
-    let ops = make_ops(guard);
-    let stop = vpn.stop.subscribe();
-    let config_rx = vpn.config.subscribe();
-    let manager = Manager::new(links.clone(), router.clone(), ops, config_rx, stop);
-    vpn.manager = Some(tokio::spawn(manager.run()));
+        .map_err(|err| io::Error::new(err.kind(), format!("blocking DNS for VPN mode: {err}")))?;
+    if let Some(guard) = guard {
+        vpn.dns = Some(guard);
+        if let Some(dns) = &vpn.dns {
+            permit_dns(dns).map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!("allowing DNS through the shared adapter: {err}"),
+                )
+            })?;
+        }
+    }
+    Ok(vpn)
+}
+
+#[cfg(test)]
+async fn start_managed<O: TunnelOps>(
+    config: VpnConfig,
+    links: &Arc<Links>,
+    router: &Arc<Router>,
+    block_dns: impl FnOnce() -> io::Result<Option<DnsGuard>>,
+    make_ops: impl FnOnce(Option<Arc<DnsGuard>>) -> O,
+) -> io::Result<Vpn> {
+    let mut vpn = prepare_managed(config, links, block_dns, |_| Ok(())).await?;
+    vpn.start_manager(router, make_ops(None));
     Ok(vpn)
 }
 
 struct Running<H> {
     config: PoolConfig,
     handle: H,
-    slot: u32,
     epoch: u64,
     down_since: Option<tokio::time::Instant>,
 }
@@ -343,7 +372,6 @@ struct Manager<O: TunnelOps> {
     failed: HashMap<(String, String), tokio::time::Instant>,
     known_configs: HashMap<String, Option<SystemTime>>,
     last_reorders: Option<u64>,
-    slots: HashSet<u32>,
     next_index: u32,
 }
 
@@ -367,7 +395,6 @@ impl<O: TunnelOps> Manager<O> {
             failed: HashMap::new(),
             known_configs: HashMap::new(),
             last_reorders: None,
-            slots: HashSet::new(),
             next_index: 1,
         }
     }
@@ -406,15 +433,6 @@ impl<O: TunnelOps> Manager<O> {
             });
         }
         while tasks.join_next().await.is_some() {}
-        self.slots.clear();
-    }
-
-    fn free_slot(&self) -> u32 {
-        let mut slot = 0;
-        while self.slots.contains(&slot) {
-            slot += 1;
-        }
-        slot
     }
 
     async fn pass(&mut self) -> bool {
@@ -580,7 +598,6 @@ impl<O: TunnelOps> Manager<O> {
                 if let Some(run) = self.running.remove(&network) {
                     let ops = self.ops.clone();
                     ops.stop(run.handle).await;
-                    self.slots.remove(&run.slot);
                 }
                 continue;
             };
@@ -596,7 +613,6 @@ impl<O: TunnelOps> Manager<O> {
             };
             let ops = self.ops.clone();
             ops.stop(run.handle).await;
-            self.slots.remove(&run.slot);
             if self.stopping() || self.config_rx.has_changed().unwrap_or(false) {
                 return true;
             }
@@ -639,21 +655,17 @@ impl<O: TunnelOps> Manager<O> {
             if self.stopping() || self.config_rx.has_changed().unwrap_or(false) {
                 return true;
             }
-            let slot = self.free_slot();
-            self.slots.insert(slot);
             let index = self.next_index;
             self.next_index += 1;
             let request = StartRequest {
                 config: pool.clone(),
                 info,
-                adapter: format!("{VPN_TUN_PREFIX}{slot}"),
                 index,
             };
             let ops = self.ops.clone();
             let started = ops.start(request).await;
             match started {
                 Err(err) => {
-                    self.slots.remove(&slot);
                     if self.stopping() || self.config_rx.has_changed().unwrap_or(false) {
                         return true;
                     }
@@ -674,14 +686,12 @@ impl<O: TunnelOps> Manager<O> {
                     if self.stopping() {
                         let ops = self.ops.clone();
                         ops.stop(handle).await;
-                        self.slots.remove(&slot);
                         return true;
                     }
                     let applied = link.set_egress_if(epoch, Egress::Tunnel { if_index, ipv4 });
                     if self.stopping() {
                         let ops = self.ops.clone();
                         ops.stop(handle).await;
-                        self.slots.remove(&slot);
                         return true;
                     }
                     match applied {
@@ -692,7 +702,6 @@ impl<O: TunnelOps> Manager<O> {
                                 Running {
                                     config: pool,
                                     handle,
-                                    slot,
                                     epoch: new_epoch,
                                     down_since: None,
                                 },
@@ -706,7 +715,6 @@ impl<O: TunnelOps> Manager<O> {
                         None => {
                             let ops = self.ops.clone();
                             ops.stop(handle).await;
-                            self.slots.remove(&slot);
                             return true;
                         }
                     }
@@ -745,121 +753,6 @@ fn same_config(a: &PoolConfig, b: &PoolConfig) -> bool {
 fn read_config(path: &Path) -> Result<WgConfig, String> {
     let text = fs::read_to_string(path).map_err(|err| format!("could not read: {err}"))?;
     parse(&text)
-}
-
-fn create_adapter(
-    name: &str,
-    address: Ipv4Addr,
-    mtu: u16,
-    wintun: PathBuf,
-) -> io::Result<tun::Device> {
-    let mut config = tun::Configuration::default();
-    config
-        .tun_name(name)
-        .address(address)
-        .netmask(NETMASK)
-        .mtu(mtu)
-        .up()
-        .platform_config(move |p| p.wintun_file(wintun.into_os_string()));
-    tun::create(&config).map_err(io::Error::other)
-}
-
-/// Creates the tunnel adapter, route, outer socket and pump, returning
-/// everything that must stay alive for the tunnel to keep working.
-async fn tunnel(
-    info: &LinkInfo,
-    config: WgConfig,
-    adapter_name: String,
-    index: u32,
-    stop: watch::Receiver<bool>,
-) -> io::Result<(u32, Route, Vec<JoinHandle<()>>)> {
-    let wintun = wintun_path();
-    let (address, mtu) = (config.address, config.mtu);
-    let device =
-        tokio::task::spawn_blocking(move || create_adapter(&adapter_name, address, mtu, wintun))
-            .await
-            .map_err(io::Error::other)??;
-    let if_index = device.tun_index().map_err(io::Error::other)? as u32;
-    let device = tun::AsyncDevice::new(device)?;
-    let route =
-        Route::add_with_metric(if_index, IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0, ROUTE_METRIC)?;
-    // The encrypted socket leaves through the real card, never the tunnel.
-    let socket = dial::udp(info, false)?;
-    socket.connect(config.endpoint).await?;
-    let tunn = Tunn::new(
-        StaticSecret::from(config.private_key),
-        PublicKey::from(config.peer_public_key),
-        config.preshared_key,
-        Some(KEEPALIVE_S),
-        index,
-        None,
-    );
-    let (to_pump, from_adapter) = mpsc::channel(CHANNEL_CAPACITY);
-    let (to_adapter, from_pump) = mpsc::channel(CHANNEL_CAPACITY);
-    let device = Arc::new(device);
-    let tasks = vec![
-        tokio::spawn(pump::run(
-            tunn,
-            socket,
-            from_adapter,
-            to_adapter,
-            stop.clone(),
-        )),
-        tokio::spawn(read_adapter(device.clone(), to_pump, stop.clone())),
-        tokio::spawn(write_adapter(device, from_pump, stop)),
-    ];
-    Ok((if_index, route, tasks))
-}
-
-// A cancelled Wintun read parks a blocking thread, so reads get their own task and only stop cancels one.
-async fn read_adapter(
-    device: Arc<tun::AsyncDevice>,
-    to_pump: mpsc::Sender<Vec<u8>>,
-    mut stop: watch::Receiver<bool>,
-) {
-    let mut buf = vec![0u8; PACKET_BUF];
-    loop {
-        let read = tokio::select! {
-            _ = super::stopped(&mut stop) => break,
-            read = device.recv(&mut buf) => read,
-        };
-        match read {
-            Ok(len) => match to_pump.try_send(buf[..len].to_vec()) {
-                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-                Err(mpsc::error::TrySendError::Closed(_)) => break,
-            },
-            Err(err) => {
-                log::debug!("vpn adapter read failed: {err}");
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        }
-    }
-}
-
-// Writes get their own task too, so a slow adapter write never holds up reads.
-async fn write_adapter(
-    device: Arc<tun::AsyncDevice>,
-    mut from_pump: mpsc::Receiver<Vec<u8>>,
-    mut stop: watch::Receiver<bool>,
-) {
-    loop {
-        let packet = tokio::select! {
-            _ = super::stopped(&mut stop) => break,
-            packet = from_pump.recv() => match packet {
-                Some(packet) => packet,
-                None => break,
-            },
-        };
-        tokio::select! {
-            _ = super::stopped(&mut stop) => break,
-            result = device.send(&packet) => {
-                // A transient write error must not end the tunnel task.
-                if let Err(err) = result {
-                    log::debug!("vpn adapter write failed: {err}");
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1017,7 +910,6 @@ mod tests {
     struct StartRecord {
         network: String,
         config: String,
-        adapter: String,
         index: u32,
     }
 
@@ -1127,7 +1019,6 @@ mod tests {
                 inner.starts.push(StartRecord {
                     network: request.info.name.clone(),
                     config: name.clone(),
-                    adapter: request.adapter.clone(),
                     index: request.index,
                 });
                 if inner.fail.contains(&name) {
@@ -1548,7 +1439,6 @@ mod tests {
             .into_iter()
             .find(|s| s.network == "B" && s.config == "c1")
             .unwrap();
-        assert_eq!(record.adapter, format!("{VPN_TUN_PREFIX}0"));
         assert_eq!(record.index, 2);
         assert!(fake.violations().is_empty(), "{:?}", fake.violations());
         vpn.stop().await;
@@ -1614,7 +1504,6 @@ mod tests {
             .into_iter()
             .find(|s| s.network == "C" && s.config == "c1")
             .unwrap();
-        assert_eq!(record.adapter, format!("{VPN_TUN_PREFIX}0"));
         assert_eq!(record.index, 3);
         assert!(fake.violations().is_empty(), "{:?}", fake.violations());
         vpn.stop().await;
@@ -1765,6 +1654,35 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn preparing_blocks_links_before_the_manager_starts() {
+        let links = test_links(&["A", "B"]);
+        let router = router(&links);
+        let fake = Fake::new();
+        let mut vpn = prepare_managed(
+            vpn_config(&["A"], &["c1"], false),
+            &links,
+            || Ok(None),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+        for link in links.all() {
+            assert_eq!(link.egress(), Egress::Blocked);
+        }
+        assert!(links.dns_needs_tunnel());
+        assert!(fake.starts().is_empty());
+        assert!(!vpn.is_running());
+
+        vpn.start_manager(&router, fake.clone());
+        wait_until(|| fake.active().contains("c1")).await;
+        assert!(vpn.is_running());
+        vpn.stop().await;
+        for link in links.all() {
+            assert_eq!(link.egress(), Egress::Direct);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn dropping_a_vpn_restores_direct() {
         let links = test_links(&["A", "B"]);
         let router = router(&links);
@@ -1830,9 +1748,15 @@ mod tests {
                 relaxed,
                 reorders: 0,
             };
-            let vpn = start_managed(vpn, &links, &router, || Ok(None), RealTunnels::new)
-                .await
-                .unwrap();
+            let vpn = start_managed(
+                vpn,
+                &links,
+                &router,
+                || Ok(None),
+                |_| RealTunnels::without_adapter(),
+            )
+            .await
+            .unwrap();
             let wifi = links.get("Wi-Fi").unwrap();
             wait_until(|| wifi.vpn_note().error.is_some()).await;
             let error = wifi.vpn_note().error.unwrap();

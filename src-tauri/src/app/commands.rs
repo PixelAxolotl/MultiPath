@@ -173,6 +173,7 @@ pub async fn set_option(app: AppHandle, change: OptionChange) -> Result<Status, 
     Ok(current(&app))
 }
 
+#[cfg(windows)]
 async fn apply_vpn(app: &AppHandle, state: &AppState) -> Result<(), String> {
     match state.apply_vpn().await {
         Ok(()) => Ok(()),
