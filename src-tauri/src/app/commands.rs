@@ -160,7 +160,15 @@ pub async fn set_option(app: AppHandle, change: OptionChange) -> Result<Status, 
             return Err(err);
         }
     } else if vpn_changed {
-        apply_vpn(&app, &state).await?;
+        if let Err(err) = state.apply_vpn().await {
+            // Still running without a VPN, so the switch must not claim otherwise.
+            let switched_on = !before.vpn_enabled && after.vpn_enabled;
+            if switched_on && state.is_on() && !state.links.dns_needs_tunnel() {
+                state.update_settings(|s| s.vpn_enabled = false);
+            }
+            ticker::publish(&app);
+            return Err(err);
+        }
     }
     Ok(current(&app))
 }
