@@ -360,7 +360,7 @@ fn own_program_name() -> Option<&'static str> {
     .as_deref()
 }
 
-fn is_refused(name: &str) -> bool {
+pub(crate) fn is_refused(name: &str) -> bool {
     name.eq_ignore_ascii_case("svchost.exe")
         || name.eq_ignore_ascii_case("System")
         || name.eq_ignore_ascii_case("MultiPath.exe")

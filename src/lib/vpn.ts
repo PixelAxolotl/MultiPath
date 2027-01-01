@@ -72,3 +72,35 @@ export function vpnNotice(status: Status): string | null {
     ? "No VPN is working, so nothing can connect."
     : "No VPN is working, so sites can't be looked up.";
 }
+
+export function vpnBypassVisible(enabled: boolean): boolean {
+  return enabled;
+}
+
+export function vpnBypassDescription(): string {
+  return "These apps connect directly and show your real address, even in Lockdown.";
+}
+
+export function vpnBypassEmptyText(): string {
+  return "No apps skip the VPN.";
+}
+
+export function vpnBypassPickerEmptyText(): string {
+  return "No other apps are using the network.";
+}
+
+export function vpnBypassPickerHint(): string {
+  return "An app that uses several programs needs each one added.";
+}
+
+export function vpnBypassListState(
+  loading: boolean,
+  appCount: number,
+): "loading" | "empty" | "apps" {
+  if (loading) return "loading";
+  return appCount === 0 ? "empty" : "apps";
+}
+
+export function vpnBypassRestartText(added: boolean): string | null {
+  return added ? "Restart the app if it's already open." : null;
+}

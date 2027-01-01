@@ -10,7 +10,7 @@ use super::settings::VpnMode;
 use super::state::AppState;
 use crate::engine::{TUN_V4, TUN_V6};
 use crate::net::links::{Egress, HealthState};
-use crate::net::router::Proto;
+use crate::net::router::{Proto, Via};
 use crate::sys;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -44,6 +44,7 @@ pub struct VpnPool {
     pub active: bool,
     pub configs: Vec<VpnPoolConfig>,
     pub networks: Vec<String>,
+    pub bypass: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -122,6 +123,7 @@ pub struct Connection {
     pub rx_rate: u64,
     pub tx_rate: u64,
     pub seconds: u64,
+    pub skips_vpn: bool,
 }
 
 /// Below this much download, in bytes/s, the ring shows connections instead.
@@ -304,6 +306,7 @@ pub fn build(state: &AppState) -> Status {
             })
             .collect(),
         networks: pool_networks,
+        bypass: settings.vpn_bypass.clone(),
     };
     Status {
         platform: std::env::consts::OS,
@@ -400,6 +403,7 @@ pub fn connections(state: &AppState) -> Vec<Connection> {
                 rx_rate: rate(rx, rx_before),
                 tx_rate: rate(tx, tx_before),
                 seconds: now.duration_since(flow.started).as_secs(),
+                skips_vpn: flow.via() == Via::Direct,
             }
         })
         .collect();
@@ -425,7 +429,10 @@ fn build_link_names(state: &AppState) -> HashMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::links::{Egress, HealthState};
+    use crate::engine::Flows;
+    use crate::net::links::{Egress, HealthState, Link, LinkInfo};
+    use crate::net::router::{Lease, Via};
+    use std::sync::Arc;
 
     fn tunnel() -> Egress {
         Egress::Tunnel {
@@ -654,5 +661,67 @@ mod tests {
         assert_eq!(percents(&[5, 0]), vec![100, 0]);
         assert_eq!(percents(&[0, 0]), vec![0, 0]);
         assert_eq!(percents(&[]), Vec::<u8>::new());
+    }
+
+    fn test_state(name: &str) -> AppState {
+        let dir =
+            std::env::temp_dir().join(format!("multipath-status-{name}-{}", std::process::id()));
+        AppState::new(dir, false)
+    }
+
+    #[test]
+    fn status_carries_the_bypass_list() {
+        let state = test_state("bypass");
+        state.settings.lock().unwrap().vpn_bypass = vec!["Discord.exe".into(), "Zoom.exe".into()];
+        let status = build(&state);
+        assert_eq!(status.vpn.bypass, ["Discord.exe", "Zoom.exe"]);
+        let json = serde_json::to_value(&status.vpn).unwrap();
+        assert_eq!(
+            json["bypass"],
+            serde_json::json!(["Discord.exe", "Zoom.exe"])
+        );
+    }
+
+    #[test]
+    fn connections_mark_only_direct_flows_as_skipping_the_vpn() {
+        let state = test_state("skips");
+        let link = Arc::new(Link::new(
+            "wifi".into(),
+            LinkInfo {
+                if_index: 1,
+                name: "wifi".into(),
+                description: String::new(),
+                kind: "wifi",
+                ipv4: Some(std::net::Ipv4Addr::new(192, 168, 1, 2)),
+                ipv6: None,
+                gateway: None,
+                speed_bps: None,
+                present: true,
+            },
+        ));
+        let flows = Arc::new(Flows::default());
+        let direct = flows.open(
+            Proto::Tcp,
+            "10.77.0.1:40001".parse().unwrap(),
+            "1.1.1.1:443".parse().unwrap(),
+        );
+        let lease = Lease::new(link.clone(), Proto::Tcp, link.direct_epoch(), Via::Direct);
+        direct.carried_by(&lease);
+        let vpn = flows.open(
+            Proto::Tcp,
+            "10.77.0.1:40002".parse().unwrap(),
+            "8.8.8.8:443".parse().unwrap(),
+        );
+        let lease = Lease::new(link.clone(), Proto::Tcp, link.epoch(), Via::Vpn);
+        vpn.carried_by(&lease);
+        *state.flows.write().unwrap() = Some(flows);
+
+        let list = connections(&state);
+        let find = |id| list.iter().find(|c| c.id == id).unwrap();
+        assert!(find(direct.id).skips_vpn);
+        assert!(!find(vpn.id).skips_vpn);
+        assert!(serde_json::to_string(find(direct.id))
+            .unwrap()
+            .contains(r#""skipsVpn":true"#));
     }
 }

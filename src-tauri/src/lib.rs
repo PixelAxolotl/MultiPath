@@ -75,6 +75,10 @@ pub fn run() {
             commands::order_vpn_configs,
             commands::order_vpn_networks,
             commands::hide_vpn_network,
+            commands::list_network_apps,
+            commands::add_bypass_app,
+            commands::pick_bypass_app,
+            commands::remove_bypass_app,
             commands::list_connections,
             commands::prepare_update_install,
         ])

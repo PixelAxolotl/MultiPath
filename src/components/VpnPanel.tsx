@@ -3,6 +3,7 @@ import { ChevronDown, ChevronUp, X } from "lucide-react";
 import type { LinkStatus, Status, VpnConfig } from "../api/types";
 import {
   moved,
+  vpnBypassVisible,
   vpnConfigDetail,
   vpnLabel,
   vpnNetworks,
@@ -10,6 +11,7 @@ import {
   vpnSwitchText,
 } from "../lib/vpn";
 import { Section } from "./Section";
+import { SkipVpnList } from "./SkipVpnList";
 import { Toggle } from "./Toggle";
 
 interface Props {
@@ -23,6 +25,10 @@ interface Props {
   onOrderConfigs: (names: string[]) => Promise<unknown>;
   onOrderNetworks: (ids: string[]) => Promise<unknown>;
   onHideNetwork: (id: string) => Promise<unknown>;
+  onListApps: () => Promise<string[]>;
+  onAddBypassApp: (name: string) => Promise<boolean>;
+  onPickBypassApp: () => Promise<boolean>;
+  onRemoveBypassApp: (name: string) => Promise<boolean>;
 }
 
 const MODES: { value: Status["settings"]["vpnMode"]; label: string }[] = [
@@ -47,6 +53,10 @@ export function VpnPanel({
   onOrderConfigs,
   onOrderNetworks,
   onHideNetwork,
+  onListApps,
+  onAddBypassApp,
+  onPickBypassApp,
+  onRemoveBypassApp,
 }: Props) {
   const [busy, setBusy] = useState(false);
   const radios = useRef<(HTMLButtonElement | null)[]>([]);
@@ -60,10 +70,10 @@ export function VpnPanel({
   const mode = status.settings.vpnMode;
   const networks = vpnNetworks(status);
 
-  const run = async (command: () => Promise<unknown>) => {
+  const run = async <T,>(command: () => Promise<T>): Promise<T> => {
     setBusy(true);
     try {
-      await command();
+      return await command();
     } finally {
       setBusy(false);
     }
@@ -286,6 +296,17 @@ export function VpnPanel({
           ))}
         </>
       )}
+
+      {vpnBypassVisible(vpnEnabled) && (
+        <SkipVpnList
+          apps={pool.bypass}
+          busy={busy}
+          onList={onListApps}
+          onAdd={(name) => run(() => onAddBypassApp(name))}
+          onPick={() => run(() => onPickBypassApp())}
+          onRemove={(name) => run(() => onRemoveBypassApp(name))}
+        />
+      )}
     </Section>
   );
 }
@@ -304,7 +325,7 @@ interface ConfigRowProps {
   busy: boolean;
   bindRef: (key: string) => (el: HTMLButtonElement | null) => void;
   onMove: (by: -1 | 1) => void;
-  onRemove: () => Promise<void>;
+  onRemove: () => Promise<unknown>;
 }
 
 function ConfigRow({

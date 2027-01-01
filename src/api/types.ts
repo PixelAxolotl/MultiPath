@@ -20,6 +20,7 @@ export interface VpnPool {
   active: boolean;
   configs: VpnConfig[];
   networks: string[];
+  bypass: string[];
 }
 
 export interface LinkStatus {
@@ -93,6 +94,7 @@ export interface Connection {
   rxRate: number;
   txRate: number;
   seconds: number;
+  skipsVpn: boolean;
 }
 
 /** Settings a change can carry; fields left out stay as they are. */

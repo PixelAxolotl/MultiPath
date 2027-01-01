@@ -425,6 +425,41 @@ async fn wait_until_closed<A>(weak: Weak<A>) {
     }
 }
 
+#[cfg(test)]
+mod bypass_tests {
+    use super::*;
+    use crate::net::links::{Egress, EgressPolicy};
+    use crate::net::router::Via;
+
+    #[test]
+    fn changing_the_bypass_list_reaches_the_router_at_once() {
+        let dir = std::env::temp_dir().join(format!("multipath-bypass-{}", std::process::id()));
+        let state = AppState::new(dir.clone(), false);
+        state.links.set_egress_policy(EgressPolicy {
+            default: Egress::Blocked,
+            dns_needs_tunnel: true,
+        });
+        let dest = "1.1.1.1:443".parse().unwrap();
+        assert_eq!(
+            state.router.via_for(dest, || Some("Discord.exe".into())),
+            Via::Vpn
+        );
+        state.update_settings(|s| s.add_vpn_bypass("Discord.exe").unwrap());
+        assert_eq!(
+            state.router.via_for(dest, || Some("Discord.exe".into())),
+            Via::Direct
+        );
+        assert!(state.links.bypass_listed());
+        state.update_settings(|s| s.remove_vpn_bypass("discord.exe"));
+        assert_eq!(
+            state.router.via_for(dest, || Some("Discord.exe".into())),
+            Via::Vpn
+        );
+        assert!(!state.links.bypass_listed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// Drops the stored adapter if the slot can be taken within `timeout`.
 #[cfg(windows)]
 async fn release_adapter_from<A>(slot: &tokio::sync::Mutex<Option<Arc<A>>>, timeout: Duration) {

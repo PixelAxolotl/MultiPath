@@ -1,11 +1,15 @@
 import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import { ChevronRight } from "lucide-react";
 import {
+  addBypassApp,
   addVpnConfigs,
   errorText,
   hideVpnNetwork,
+  listNetworkApps,
   orderVpnConfigs,
   orderVpnNetworks,
+  pickBypassApp,
+  removeBypassApp,
   removeVpnConfig,
   setLinkWeight,
   setOption,
@@ -46,8 +50,35 @@ export function Settings({ status, onStatus, onBack, update }: Props) {
   const vpnCommand = (command: Promise<Status>) => {
     setError(null);
     return command
-      .then(onStatus)
-      .catch((e) => setError(errorText(e)));
+      .then((next) => {
+        onStatus(next);
+        return true;
+      })
+      .catch((e) => {
+        setError(errorText(e));
+        return false;
+      });
+  };
+
+  const bypassAdded = (command: Promise<Status>, before: string[]) => {
+    setError(null);
+    return command
+      .then((next) => {
+        onStatus(next);
+        return next.vpn.bypass.length > before.length;
+      })
+      .catch((e) => {
+        setError(errorText(e));
+        return false;
+      });
+  };
+
+  const listApps = () => {
+    setError(null);
+    return listNetworkApps().catch((e) => {
+      setError(errorText(e));
+      throw e;
+    });
   };
 
   return (
@@ -116,6 +147,10 @@ export function Settings({ status, onStatus, onBack, update }: Props) {
               onOrderConfigs={(names) => vpnCommand(orderVpnConfigs(names))}
               onOrderNetworks={(ids) => vpnCommand(orderVpnNetworks(ids))}
               onHideNetwork={(id) => vpnCommand(hideVpnNetwork(id))}
+              onListApps={listApps}
+              onAddBypassApp={(name) => bypassAdded(addBypassApp(name), status.vpn.bypass)}
+              onPickBypassApp={() => bypassAdded(pickBypassApp(), status.vpn.bypass)}
+              onRemoveBypassApp={(name) => vpnCommand(removeBypassApp(name))}
             />
           </>
         )}

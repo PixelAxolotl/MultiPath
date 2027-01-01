@@ -66,6 +66,9 @@ pub struct Settings {
     pub vpn_networks: Vec<String>,
     /// Networks taken out of the priority list; left out while they aren't present.
     pub vpn_hidden_networks: Vec<String>,
+    /// Program file names whose IPv4 flows skip the VPN.
+    #[serde(default, deserialize_with = "deserialize_bypass")]
+    pub vpn_bypass: Vec<String>,
 }
 
 impl Default for Settings {
@@ -85,8 +88,68 @@ impl Default for Settings {
             vpn_configs: Vec::new(),
             vpn_networks: Vec::new(),
             vpn_hidden_networks: Vec::new(),
+            vpn_bypass: Vec::new(),
         }
     }
+}
+
+pub(crate) fn normalize_bypass_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    let valid = !name.is_empty()
+        && name.chars().count() <= 255
+        && !name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\\' | '/' | ':'));
+    if !valid {
+        return Err("Use an app's .exe file name without a path.".into());
+    }
+    if crate::net::router::is_refused(name) {
+        return Err(format!(
+            "{name} can't skip the VPN: Windows or MultiPath itself needs it."
+        ));
+    }
+    if !name.to_ascii_lowercase().ends_with(".exe") {
+        return Err("Use an app's .exe file name without a path.".into());
+    }
+    Ok(name.to_owned())
+}
+
+fn sort_bypass(names: &mut [String]) {
+    names.sort_by(|a, b| {
+        a.to_ascii_lowercase()
+            .cmp(&b.to_ascii_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+}
+
+fn normalize_bypass_list(raw: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for raw in raw {
+        let Ok(name) = normalize_bypass_name(&raw) else {
+            continue;
+        };
+        if names.iter().any(|saved| saved.eq_ignore_ascii_case(&name)) {
+            continue;
+        }
+        names.push(name);
+    }
+    sort_bypass(&mut names);
+    names
+}
+
+fn deserialize_bypass<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let raw = match value {
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .filter_map(|item| item.as_str().map(str::to_owned))
+            .collect(),
+        _ => Vec::new(),
+    };
+    Ok(normalize_bypass_list(raw))
 }
 
 impl Settings {
@@ -161,8 +224,29 @@ impl Settings {
             sticky: self.sticky,
             adaptive: self.adaptive,
             block_ipv6: !self.capture_ipv6,
-            bypass: Vec::new(),
+            bypass: self.vpn_bypass.clone(),
         }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn add_vpn_bypass(&mut self, raw: &str) -> Result<(), String> {
+        let name = normalize_bypass_name(raw)?;
+        if !self
+            .vpn_bypass
+            .iter()
+            .any(|saved| saved.eq_ignore_ascii_case(&name))
+        {
+            self.vpn_bypass.push(name);
+            sort_bypass(&mut self.vpn_bypass);
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn remove_vpn_bypass(&mut self, name: &str) {
+        let name = name.trim();
+        self.vpn_bypass
+            .retain(|saved| !saved.eq_ignore_ascii_case(name));
     }
 
     pub fn load(path: &PathBuf) -> Settings {
@@ -336,5 +420,83 @@ mod tests {
             serde_json::to_string(&VpnMode::Relaxed).unwrap(),
             "\"relaxed\""
         );
+    }
+
+    #[test]
+    fn old_settings_load_with_an_empty_bypass_list() {
+        let old: Settings = serde_json::from_str(r#"{"on":false}"#).unwrap();
+        assert!(old.vpn_bypass.is_empty());
+        assert!(Settings::default().vpn_bypass.is_empty());
+    }
+
+    #[test]
+    fn hand_edited_bypass_entries_are_filtered_without_resetting_settings() {
+        let settings: Settings = serde_json::from_str(
+            r#"{"on":true,"sticky":true,"vpnBypass":["  Discord.exe  ","C:\\Program Files\\Zoom.exe","notes.txt","svchost.exe","System","MultiPath.exe","zoom.exe","DISCORD.EXE",42,7,"bad\u0000.exe"]}"#,
+        )
+        .unwrap();
+        assert_eq!(settings.vpn_bypass, ["Discord.exe", "zoom.exe"]);
+        assert!(settings.on && settings.sticky);
+    }
+
+    #[test]
+    fn bypass_names_are_normalised_deduplicated_and_refused() {
+        assert_eq!(
+            normalize_bypass_name("  Discord.EXE  "),
+            Ok("Discord.EXE".into())
+        );
+        for bad in [
+            "".to_owned(),
+            "   ".to_owned(),
+            "Discord".to_owned(),
+            "Discord.exe.bak".to_owned(),
+            r"C:\Tools\Discord.exe".to_owned(),
+            "sub/Discord.exe".to_owned(),
+            "C:Discord.exe".to_owned(),
+            "bad\u{7}name.exe".to_owned(),
+            format!("{}.exe", "a".repeat(252)),
+        ] {
+            assert!(normalize_bypass_name(&bad).is_err(), "{bad:?}");
+        }
+        assert!(normalize_bypass_name(&format!("{}.exe", "a".repeat(251))).is_ok());
+
+        for refused in ["svchost.exe", "System", "MultiPath.exe"] {
+            assert_eq!(
+                normalize_bypass_name(refused).unwrap_err(),
+                format!("{refused} can't skip the VPN: Windows or MultiPath itself needs it.")
+            );
+        }
+        assert_eq!(
+            normalize_bypass_name("SVCHOST.EXE").unwrap_err(),
+            "SVCHOST.EXE can't skip the VPN: Windows or MultiPath itself needs it."
+        );
+        let own = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .expect("test executable has a name");
+        assert!(normalize_bypass_name(&own).is_err());
+
+        let mut settings = Settings::default();
+        settings.add_vpn_bypass("  Zoom.exe ").unwrap();
+        settings.add_vpn_bypass("discord.exe").unwrap();
+        settings.add_vpn_bypass("ALARM.EXE").unwrap();
+        settings.add_vpn_bypass("DISCORD.EXE").unwrap();
+        assert_eq!(
+            settings.vpn_bypass,
+            ["ALARM.EXE", "discord.exe", "Zoom.exe"]
+        );
+        settings.remove_vpn_bypass("zoom.EXE");
+        assert_eq!(settings.vpn_bypass, ["ALARM.EXE", "discord.exe"]);
+        assert!(settings.add_vpn_bypass("svchost.exe").is_err());
+        assert_eq!(settings.vpn_bypass, ["ALARM.EXE", "discord.exe"]);
+    }
+
+    #[test]
+    fn policy_carries_the_bypass_list() {
+        let settings = Settings {
+            vpn_bypass: vec!["discord.exe".into(), "Zoom.exe".into()],
+            ..Default::default()
+        };
+        assert_eq!(settings.policy().bypass, ["discord.exe", "Zoom.exe"]);
     }
 }

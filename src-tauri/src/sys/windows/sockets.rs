@@ -234,6 +234,50 @@ pub fn socket_owner(tcp: bool, local: SocketAddr) -> Option<u32> {
     owner_from_rows(tcp, local, &found)
 }
 
+/// Process IDs that currently own a TCP or UDP socket.
+pub fn socket_processes() -> Vec<u32> {
+    let mut pids = std::collections::BTreeSet::new();
+    let tcp = |af: u16| {
+        read_table(|p, s| unsafe {
+            GetExtendedTcpTable(p, s, 0, af as u32, TCP_TABLE_OWNER_PID_ALL, 0)
+        })
+    };
+    let udp = |af: u16| {
+        read_table(|p, s| unsafe {
+            GetExtendedUdpTable(p, s, 0, af as u32, UDP_TABLE_OWNER_PID, 0)
+        })
+    };
+    if let Some(buf) = tcp(AF_INET) {
+        for r in rows::<MIB_TCPROW_OWNER_PID>(&buf) {
+            if r.dwOwningPid != 0 {
+                pids.insert(r.dwOwningPid);
+            }
+        }
+    }
+    if let Some(buf) = tcp(AF_INET6) {
+        for r in rows::<MIB_TCP6ROW_OWNER_PID>(&buf) {
+            if r.dwOwningPid != 0 {
+                pids.insert(r.dwOwningPid);
+            }
+        }
+    }
+    if let Some(buf) = udp(AF_INET) {
+        for r in rows::<MIB_UDPROW_OWNER_PID>(&buf) {
+            if r.dwOwningPid != 0 {
+                pids.insert(r.dwOwningPid);
+            }
+        }
+    }
+    if let Some(buf) = udp(AF_INET6) {
+        for r in rows::<MIB_UDP6ROW_OWNER_PID>(&buf) {
+            if r.dwOwningPid != 0 {
+                pids.insert(r.dwOwningPid);
+            }
+        }
+    }
+    pids.into_iter().collect()
+}
+
 /// The executable name of a process, such as `chrome.exe`.
 pub fn process_name(pid: u32) -> Option<String> {
     match pid {
@@ -343,6 +387,12 @@ mod tests {
             owner_from_rows(false, udp, &[row(false, "0.0.0.0", 5354, 9)]),
             None
         );
+    }
+
+    #[test]
+    fn socket_processes_lists_this_process() {
+        let _udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert!(socket_processes().contains(&std::process::id()));
     }
 
     #[test]

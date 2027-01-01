@@ -50,6 +50,10 @@ impl Flow {
         let _ = self.link.set(lease.link.id.clone());
     }
 
+    pub fn via(&self) -> Via {
+        self.via.get().copied().unwrap_or(Via::Vpn)
+    }
+
     fn abort(&self) {
         if let Some(handle) = self.abort.lock().unwrap().as_ref() {
             handle.abort();
@@ -137,7 +141,7 @@ impl Flows {
             .into_iter()
             .filter(|f| f.link.get().map(String::as_str) == Some(link_id))
             .filter(|f| {
-                let current = match f.via.get().copied().unwrap_or(Via::Vpn) {
+                let current = match f.via() {
                     Via::Vpn => vpn,
                     Via::Direct => direct,
                 };
@@ -305,6 +309,7 @@ mod tests {
         flow.carried_by(&lease);
         assert_eq!(flow.epoch.get(), Some(&3));
         assert_eq!(flow.via.get(), Some(&Via::Direct));
+        assert_eq!(flow.via(), Via::Direct);
         assert_eq!(flow.link.get().map(String::as_str), Some("wifi"));
     }
 }

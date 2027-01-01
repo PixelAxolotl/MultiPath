@@ -131,6 +131,10 @@ pub fn socket_owner(_tcp: bool, _local: std::net::SocketAddr) -> Option<u32> {
     None
 }
 
+pub fn socket_processes() -> Vec<u32> {
+    Vec::new()
+}
+
 /// The executable name of a process, such as `firefox`.
 pub fn process_name(pid: u32) -> Option<String> {
     let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;

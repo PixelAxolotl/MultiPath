@@ -29,4 +29,5 @@ pub use instance::Instance;
 pub use routes::{add_unicast_address, Route};
 pub use sockets::{
     is_oversized_datagram, pin_socket_to_interface, process_name, socket_owner, socket_owners,
+    socket_processes,
 };

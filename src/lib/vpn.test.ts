@@ -3,6 +3,13 @@ import type { LinkStatus, Status, VpnState, VpnStatus } from "../api/types";
 import {
   moved,
   vpnActive,
+  vpnBypassDescription,
+  vpnBypassEmptyText,
+  vpnBypassListState,
+  vpnBypassPickerEmptyText,
+  vpnBypassPickerHint,
+  vpnBypassRestartText,
+  vpnBypassVisible,
   vpnConfigDetail,
   vpnLabel,
   vpnNetworks,
@@ -65,7 +72,12 @@ const status = (links: LinkStatus[], over: Partial<Status> = {}): Status => ({
     vpnMode: "lockdown",
     vpnEnabled: true,
   },
-  vpn: { active: true, configs: [{ name: "home", network: links[0]?.id ?? null }], networks: links.map((l) => l.id) },
+  vpn: {
+    active: true,
+    configs: [{ name: "home", network: links[0]?.id ?? null }],
+    networks: links.map((l) => l.id),
+    bypass: [],
+  },
   ...over,
 });
 
@@ -135,7 +147,7 @@ describe("vpnNetworks", () => {
   it("orders links by the pool list, skipping ids it doesn't know", () => {
     const links = [link("a"), link("b"), link("c", { present: false })];
     const s = status(links, {
-      vpn: { active: true, configs: [], networks: ["b", "ghost", "a", "c"] },
+      vpn: { active: true, configs: [], networks: ["b", "ghost", "a", "c"], bypass: [] },
     });
     expect(vpnNetworks(s).map((l) => l.id)).toEqual(["b", "a", "c"]);
   });
@@ -146,7 +158,7 @@ describe("vpnActive", () => {
     expect(vpnActive(status([link("a")]))).toBe(true);
     expect(vpnActive(status([link("a")], { on: false }))).toBe(false);
     expect(
-      vpnActive(status([link("a")], { vpn: { active: false, configs: [], networks: ["a"] } })),
+      vpnActive(status([link("a")], { vpn: { active: false, configs: [], networks: ["a"], bypass: [] } })),
     ).toBe(false);
   });
 });
@@ -164,9 +176,34 @@ describe("vpnNotice", () => {
   it("stays quiet otherwise", () => {
     expect(vpnNotice(status([failed], { on: false }))).toBeNull();
     expect(
-      vpnNotice(status([failed], { vpn: { active: false, configs: [], networks: ["a"] } })),
+      vpnNotice(status([failed], { vpn: { active: false, configs: [], networks: ["a"], bypass: [] } })),
     ).toBeNull();
     expect(vpnNotice(status([link("a", { vpn: vpn("connected") })]))).toBeNull();
     expect(vpnNotice(status([link("a", { vpn: vpn("connecting") })]))).toBeNull();
+  });
+});
+
+describe("skip the VPN helpers", () => {
+  it("shows the list only while the VPN switch is on", () => {
+    expect(vpnBypassVisible(true)).toBe(true);
+    expect(vpnBypassVisible(false)).toBe(false);
+  });
+
+  it("uses the copy from the design", () => {
+    expect(vpnBypassDescription()).toBe(
+      "These apps connect directly and show your real address, even in Lockdown.",
+    );
+    expect(vpnBypassEmptyText()).toBe("No apps skip the VPN.");
+    expect(vpnBypassPickerEmptyText()).toBe("No other apps are using the network.");
+    expect(vpnBypassPickerHint()).toBe("An app that uses several programs needs each one added.");
+    expect(vpnBypassRestartText(true)).toBe("Restart the app if it's already open.");
+    expect(vpnBypassRestartText(false)).toBeNull();
+  });
+
+  it("shows loading, empty, or the app list in order", () => {
+    expect(vpnBypassListState(true, 0)).toBe("loading");
+    expect(vpnBypassListState(true, 5)).toBe("loading");
+    expect(vpnBypassListState(false, 0)).toBe("empty");
+    expect(vpnBypassListState(false, 2)).toBe("apps");
   });
 });

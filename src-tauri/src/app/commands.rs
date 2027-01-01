@@ -464,6 +464,135 @@ pub async fn hide_vpn_network(app: AppHandle, id: String) -> Result<Status, Stri
     }
 }
 
+#[cfg(windows)]
+async fn list_network_apps_impl(app: &AppHandle) -> Result<Vec<String>, String> {
+    let listed = app.state::<AppState>().settings().vpn_bypass;
+    tauri::async_runtime::spawn_blocking(move || {
+        let pids = sys::socket_processes();
+        filter_network_apps(pids, &listed, sys::process_name)
+    })
+    .await
+    .map_err(|err| format!("Couldn't list apps: {err}"))
+}
+
+#[cfg(windows)]
+fn add_bypass_impl(app: &AppHandle, name: &str) -> Result<Status, String> {
+    let state = app.state::<AppState>();
+    let mut result = Ok(());
+    state.update_settings(|s| result = s.add_vpn_bypass(name));
+    result?;
+    Ok(current(app))
+}
+
+#[cfg(windows)]
+fn remove_bypass_impl(app: &AppHandle, name: &str) -> Result<Status, String> {
+    let state = app.state::<AppState>();
+    state.update_settings(|s| s.remove_vpn_bypass(name));
+    Ok(current(app))
+}
+
+#[cfg(windows)]
+fn program_files() -> std::path::PathBuf {
+    std::env::var_os("ProgramFiles")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Program Files"))
+}
+
+#[cfg(windows)]
+async fn pick_exe(app: &AppHandle) -> Result<Option<std::path::PathBuf>, String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut dialog = app
+            .dialog()
+            .file()
+            .add_filter("Programs", &["exe"])
+            .set_directory(program_files());
+        if let Some(window) = app.get_webview_window(super::popup::LABEL) {
+            dialog = dialog.set_parent(&window);
+        }
+        match dialog.blocking_pick_file() {
+            None => Ok(None),
+            Some(file) => file
+                .into_path()
+                .map(Some)
+                .map_err(|err| format!("Couldn't use a picked file: {err}")),
+        }
+    })
+    .await
+    .map_err(|err| format!("Couldn't open the file picker: {err}"))?
+}
+
+#[cfg(windows)]
+async fn pick_bypass_app_impl(app: &AppHandle) -> Result<Status, String> {
+    let state = app.state::<AppState>();
+    if state.vpn_picking.swap(true, Ordering::AcqRel) {
+        return Err("A VPN config picker is already open".into());
+    }
+    let picked = pick_exe(app).await;
+    state.vpn_picking.store(false, Ordering::Release);
+    let Some(path) = picked? else {
+        return Ok(current(app));
+    };
+    let name = picked_name(&path);
+    add_bypass_impl(app, &name)
+}
+
+#[tauri::command]
+pub async fn list_network_apps(app: AppHandle) -> Result<Vec<String>, String> {
+    #[cfg(windows)]
+    {
+        list_network_apps_impl(&app).await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        // The non-Windows listing is an empty stub.
+        let _ = sys::socket_processes();
+        Err("VPN apps work only on Windows".into())
+    }
+}
+
+#[tauri::command]
+pub async fn add_bypass_app(app: AppHandle, name: String) -> Result<Status, String> {
+    #[cfg(windows)]
+    {
+        add_bypass_impl(&app, &name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, name);
+        Err("VPN apps work only on Windows".into())
+    }
+}
+
+#[tauri::command]
+pub async fn pick_bypass_app(app: AppHandle) -> Result<Status, String> {
+    #[cfg(windows)]
+    {
+        pick_bypass_app_impl(&app).await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        Err("VPN apps work only on Windows".into())
+    }
+}
+
+#[tauri::command]
+pub async fn remove_bypass_app(app: AppHandle, name: String) -> Result<Status, String> {
+    #[cfg(windows)]
+    {
+        remove_bypass_impl(&app, &name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, name);
+        Err("VPN apps work only on Windows".into())
+    }
+}
+
 #[tauri::command]
 pub fn list_connections(state: State<AppState>) -> Vec<Connection> {
     status::connections(&state)
@@ -484,6 +613,40 @@ pub async fn prepare_update_install(app: AppHandle) {
         state.release_adapter().await;
         state.save_usage();
     }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn filter_network_apps(
+    pids: impl IntoIterator<Item = u32>,
+    listed: &[String],
+    mut name_of: impl FnMut(u32) -> Option<String>,
+) -> Vec<String> {
+    let mut seen_pids = std::collections::HashSet::new();
+    let mut apps: Vec<String> = Vec::new();
+    for pid in pids {
+        if !seen_pids.insert(pid) {
+            continue;
+        }
+        let Some(raw) = name_of(pid) else {
+            continue;
+        };
+        let Ok(name) = super::settings::normalize_bypass_name(&raw) else {
+            continue;
+        };
+        if listed.iter().any(|saved| saved.eq_ignore_ascii_case(&name)) {
+            continue;
+        }
+        if apps.iter().any(|saved| saved.eq_ignore_ascii_case(&name)) {
+            continue;
+        }
+        apps.push(name);
+    }
+    apps.sort_by(|a, b| {
+        a.to_ascii_lowercase()
+            .cmp(&b.to_ascii_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    apps
 }
 
 #[cfg(test)]
@@ -510,6 +673,34 @@ mod tests {
         assert_eq!(change.vpn_mode, Some(VpnMode::Relaxed));
         let change: OptionChange = serde_json::from_str(r#"{"vpnEnabled":false}"#).unwrap();
         assert_eq!(change.vpn_enabled, Some(false));
+    }
+
+    #[test]
+    fn running_apps_are_unique_sorted_and_filtered() {
+        use std::collections::HashMap;
+        let names: HashMap<u32, &str> = [
+            (7, "Zoom.exe"),
+            (9, "chrome.exe"),
+            (10, "svchost.exe"),
+            (11, "notes.txt"),
+            (12, "DISCORD.EXE"),
+            (14, "CHROME.EXE"),
+            (15, "MultiPath.exe"),
+        ]
+        .into_iter()
+        .collect();
+        let listed = vec!["Discord.exe".to_owned()];
+        let mut asked = Vec::new();
+        let apps = filter_network_apps([7, 9, 7, 10, 11, 12, 13, 14, 15], &listed, |pid| {
+            asked.push(pid);
+            names.get(&pid).map(|s| (*s).to_owned())
+        });
+        assert_eq!(
+            asked,
+            [7, 9, 10, 11, 12, 13, 14, 15],
+            "each process opened once"
+        );
+        assert_eq!(apps, ["chrome.exe", "Zoom.exe"]);
     }
 
     #[cfg(windows)]

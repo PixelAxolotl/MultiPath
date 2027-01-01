@@ -883,6 +883,59 @@ button.setting-row:hover {
   opacity: 0.5;
 }
 
+.vpn-bypass {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.vpn-bypass-picker {
+  gap: 8px;
+}
+
+.vpn-bypass-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 140px;
+  overflow-y: auto;
+}
+
+.vpn-bypass-list > .setting-desc {
+  padding: 6px 2px;
+}
+
+.vpn-bypass-list::-webkit-scrollbar {
+  width: 6px;
+}
+
+.vpn-bypass-list::-webkit-scrollbar-thumb {
+  border-radius: 3px;
+  background: var(--rail);
+}
+
+.vpn-bypass-app {
+  width: 100%;
+  flex-shrink: 0;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: rgb(0 0 0 / 0.2);
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vpn-bypass-app:hover:not([aria-disabled="true"]) {
+  background: var(--surface-hover);
+}
+
+.vpn-bypass-app[aria-disabled="true"] {
+  opacity: 0.5;
+}
+
 .bottom-spacer {
   height: 8px;
   flex-shrink: 0;

@@ -68,6 +68,7 @@ export function Connections({ status, onBack }: Props) {
                     />
                     {c.linkName ?? "—"}
                   </span>
+                  {c.skipsVpn && <span className="chip">Skips VPN</span>}
                 </div>
               </div>
             );

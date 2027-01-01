@@ -27,6 +27,14 @@ export const orderVpnNetworks = (ids: string[]) => invoke<Status>("order_vpn_net
 
 export const hideVpnNetwork = (id: string) => invoke<Status>("hide_vpn_network", { id });
 
+export const listNetworkApps = () => invoke<string[]>("list_network_apps");
+
+export const addBypassApp = (name: string) => invoke<Status>("add_bypass_app", { name });
+
+export const pickBypassApp = () => invoke<Status>("pick_bypass_app");
+
+export const removeBypassApp = (name: string) => invoke<Status>("remove_bypass_app", { name });
+
 export const listConnections = () => invoke<Connection[]>("list_connections");
 
 /** Stops the engine before an update installs where the installer won't let MultiPath exit normally. */
