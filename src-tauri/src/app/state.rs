@@ -14,7 +14,7 @@ use super::settings::Settings;
 use super::settings::VpnMode;
 use super::usage::Usage;
 #[cfg(windows)]
-use crate::engine::VpnConfig;
+use crate::engine::{pool_configs, PoolConfig, VpnConfig};
 use crate::engine::{Engine, EngineConfig, Flows};
 use crate::net::links::Links;
 use crate::net::router::Router;
@@ -130,13 +130,29 @@ impl AppState {
         }
         self.busy.store(true, Ordering::Relaxed);
         let settings = self.settings();
+        #[cfg(windows)]
+        let vpn = {
+            let configs: Vec<PoolConfig> = match pool_configs(&self.vpn_dir) {
+                Ok(configs) => configs,
+                Err(err) => {
+                    self.busy.store(false, Ordering::Relaxed);
+                    log::error!("could not read VPN configs: {err}");
+                    let message = format!("Couldn't turn on: {err}");
+                    *self.error.lock().unwrap() = Some(message.clone());
+                    return Err(message);
+                }
+            };
+            Some(VpnConfig {
+                configs,
+                networks: Vec::new(),
+                relaxed: settings.vpn_mode == VpnMode::Relaxed,
+                reorders: 0,
+            })
+        };
         let config = EngineConfig {
             dns: settings.dns.clone(),
             #[cfg(windows)]
-            vpn: Some(VpnConfig {
-                dir: self.vpn_dir.clone(),
-                relaxed: settings.vpn_mode == VpnMode::Relaxed,
-            }),
+            vpn,
         };
         let started = Engine::start(config, self.links.clone(), self.router.clone()).await;
         self.busy.store(false, Ordering::Relaxed);

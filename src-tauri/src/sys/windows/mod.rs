@@ -12,7 +12,7 @@ mod sockets;
 
 pub use adapters::has_connector;
 pub use clock::local_date;
-pub use dns_guard::DnsGuard;
+pub use dns_guard::{DnsGuard, DnsPermit};
 pub use elevation::{can_elevate, elevates_in_place, is_elevated, relaunch_elevated, run_elevated};
 pub use icmp::icmp_echo;
 pub use instance::Instance;

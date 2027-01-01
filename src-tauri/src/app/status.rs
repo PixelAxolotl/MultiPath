@@ -203,16 +203,27 @@ pub fn build(state: &AppState) -> Status {
                 let r = link.rates.lock().unwrap();
                 (r.rx_rate, r.tx_rate)
             };
-            let vpn_file = vpn_configs
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case(&info.name))
-                .then(|| {
+            let note = link.vpn_note();
+            let vpn_file = note
+                .config
+                .as_ref()
+                .map(|config| {
                     prefs
                         .vpn_file
                         .clone()
-                        .unwrap_or_else(|| format!("{}.conf", info.name))
+                        .unwrap_or_else(|| format!("{config}.conf"))
+                })
+                .or_else(|| {
+                    vpn_configs
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(&info.name))
+                        .then(|| {
+                            prefs
+                                .vpn_file
+                                .clone()
+                                .unwrap_or_else(|| format!("{}.conf", info.name))
+                        })
                 });
-            let vpn_error = link.vpn_error();
             let vpn = vpn_status(
                 on,
                 vpn_mode_on,
@@ -220,7 +231,7 @@ pub fn build(state: &AppState) -> Status {
                 link.egress(),
                 health,
                 vpn_file.as_deref(),
-                vpn_error.as_deref(),
+                note.error.as_deref(),
             );
             LinkStatus {
                 id: link.id.clone(),

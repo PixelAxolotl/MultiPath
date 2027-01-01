@@ -11,14 +11,15 @@ use windows_sys::Win32::Foundation::{HANDLE, NO_ERROR};
 use windows_sys::Win32::NetworkManagement::IpHelper::ConvertInterfaceIndexToLuid;
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
-    FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmSubLayerAdd0, FwpmTransactionAbort0,
-    FwpmTransactionBegin0, FwpmTransactionCommit0, FWPM_ACTION0, FWPM_CONDITION_FLAGS,
-    FWPM_CONDITION_IP_LOCAL_INTERFACE, FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_PORT,
-    FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER_CONDITION0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-    FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0,
-    FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_ACTION_TYPE, FWP_CONDITION_FLAG_IS_LOOPBACK,
-    FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0, FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_ALL_SET,
-    FWP_MATCH_TYPE, FWP_UINT16, FWP_UINT32, FWP_UINT64, FWP_UINT8, FWP_VALUE0, FWP_VALUE0_0,
+    FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterDeleteById0, FwpmSubLayerAdd0,
+    FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0, FWPM_ACTION0,
+    FWPM_CONDITION_FLAGS, FWPM_CONDITION_IP_LOCAL_INTERFACE, FWPM_CONDITION_IP_PROTOCOL,
+    FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
+    FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_SESSION0,
+    FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0, FWP_ACTION_BLOCK, FWP_ACTION_PERMIT,
+    FWP_ACTION_TYPE, FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0,
+    FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_ALL_SET, FWP_MATCH_TYPE, FWP_UINT16, FWP_UINT32, FWP_UINT64,
+    FWP_UINT8, FWP_VALUE0, FWP_VALUE0_0,
 };
 use windows_sys::Win32::Networking::WinSock::{IPPROTO_TCP, IPPROTO_UDP};
 use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
@@ -33,6 +34,11 @@ const DNS_PORT: u16 = 53;
 /// passed to [`DnsGuard::permit`], until dropped.
 pub struct DnsGuard {
     engine: HANDLE,
+}
+
+/// Filters that allow DNS through one interface; pass back to `revoke`.
+pub struct DnsPermit {
+    filters: Vec<u64>,
 }
 
 // The WFP engine handle may be used and closed from any thread.
@@ -64,30 +70,45 @@ impl DnsGuard {
     }
 
     /// Allows DNS to leave through the interface with index `if_index`.
-    pub fn permit(&self, if_index: u32) -> io::Result<()> {
+    pub fn permit(&self, if_index: u32) -> io::Result<DnsPermit> {
         let mut net_luid = NET_LUID_LH::default();
         check(
             unsafe { ConvertInterfaceIndexToLuid(if_index, &mut net_luid) },
             &format!("converting interface {if_index} to a LUID"),
         )?;
         let mut luid = unsafe { net_luid.Value };
-        transaction(self.engine, || {
+        let filters = transaction(self.engine, || {
+            let mut filters = Vec::with_capacity(2);
             for (layer, family) in [
                 (FWPM_LAYER_ALE_AUTH_CONNECT_V4, "IPv4"),
                 (FWPM_LAYER_ALE_AUTH_CONNECT_V6, "IPv6"),
             ] {
                 let mut conditions = dns_conditions();
                 conditions.push(interface_condition(&mut luid));
-                self.add_filter(
+                filters.push(self.add_filter(
                     layer,
                     PERMIT_WEIGHT,
                     FWP_ACTION_PERMIT,
                     &mut conditions,
                     &format!("adding the {family} DNS permit filter for interface {if_index}"),
-                )?;
+                )?);
             }
-            Ok(())
-        })
+            Ok(filters)
+        })?;
+        Ok(DnsPermit { filters })
+    }
+
+    /// Removes the filters a permit added.
+    pub fn revoke(&self, permit: DnsPermit) {
+        for id in permit.filters {
+            let code = unsafe { FwpmFilterDeleteById0(self.engine, id) };
+            if code != NO_ERROR {
+                log::warn!(
+                    "revoking DNS permit filter {id} failed: {}",
+                    io::Error::from_raw_os_error(code as i32)
+                );
+            }
+        }
     }
 
     fn install_blocks(&self) -> io::Result<()> {
@@ -135,7 +156,7 @@ impl DnsGuard {
         action: FWP_ACTION_TYPE,
         conditions: &mut [FWPM_FILTER_CONDITION0],
         step: &str,
-    ) -> io::Result<()> {
+    ) -> io::Result<u64> {
         let filter = FWPM_FILTER0 {
             displayData: display_data(),
             layerKey: layer,
@@ -156,7 +177,8 @@ impl DnsGuard {
         check(
             unsafe { FwpmFilterAdd0(self.engine, &filter, ptr::null_mut(), &mut id) },
             step,
-        )
+        )?;
+        Ok(id)
     }
 }
 
@@ -174,23 +196,26 @@ impl Drop for DnsGuard {
     }
 }
 
-fn transaction(engine: HANDLE, work: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+fn transaction<T>(engine: HANDLE, work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     check(
         unsafe { FwpmTransactionBegin0(engine, 0) },
         "beginning the WFP transaction",
     )?;
-    if let Err(err) = work() {
+    let value = match work() {
+        Ok(value) => value,
+        Err(err) => {
+            unsafe { FwpmTransactionAbort0(engine) };
+            return Err(err);
+        }
+    };
+    if let Err(err) = check(
+        unsafe { FwpmTransactionCommit0(engine) },
+        "committing the WFP transaction",
+    ) {
         unsafe { FwpmTransactionAbort0(engine) };
         return Err(err);
     }
-    let result = check(
-        unsafe { FwpmTransactionCommit0(engine) },
-        "committing the WFP transaction",
-    );
-    if result.is_err() {
-        unsafe { FwpmTransactionAbort0(engine) };
-    }
-    result
+    Ok(value)
 }
 
 fn check(code: u32, step: &str) -> io::Result<()> {

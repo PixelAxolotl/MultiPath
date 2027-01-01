@@ -1,25 +1,29 @@
-//! One WireGuard tunnel per network. Links with a config are blocked before
-//! anything else runs, so they never send directly without a working tunnel.
+//! WireGuard tunnels, matched to the active networks while MultiPath runs.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use boringtun::noise::Tunn;
 use boringtun::x25519::{PublicKey, StaticSecret};
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tun::AbstractDevice;
 
+use super::assign::{self, Inputs};
 use super::{wintun_path, VPN_TUN_PREFIX};
 use crate::net::dial;
-use crate::net::links::{Egress, EgressPolicy, Link, Links};
+use crate::net::links::{Egress, EgressPolicy, HealthState, LinkInfo, Links, VpnNote};
+use crate::net::router::Router;
 use crate::net::wg::config::{parse, WgConfig};
 use crate::net::wg::pump;
-use crate::sys::{DnsGuard, Route};
+use crate::sys::{DnsGuard, DnsPermit, Route};
 
 /// High enough that nothing routes through a tunnel unless pinned to it.
 const ROUTE_METRIC: u32 = 9000;
@@ -27,11 +31,33 @@ const KEEPALIVE_S: u16 = 25;
 const CHANNEL_CAPACITY: usize = 1024;
 const PACKET_BUF: usize = 65_535;
 const NETMASK: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 255);
+/// A tunnel whose health is Down this long moves away from its config.
+const FAILOVER_AFTER: Duration = Duration::from_secs(20);
+/// A failed (network, config) pair is remembered this long.
+const RETRY_AFTER: Duration = Duration::from_secs(5 * 60);
+const TICK: Duration = Duration::from_secs(1);
 
-/// The `.conf` files in `dir`, as `(stem, path)` sorted by stem. A missing
-/// folder means VPN mode is off; any other read error is an error so an
-/// unreadable folder never silently turns VPN mode off.
-pub fn configs(dir: &Path) -> io::Result<Vec<(String, PathBuf)>> {
+#[derive(Clone, Debug, PartialEq)]
+pub struct PoolConfig {
+    pub name: String,
+    pub path: PathBuf,
+    pub modified: Option<SystemTime>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VpnConfig {
+    /// Best first; empty means VPN mode is off.
+    pub configs: Vec<PoolConfig>,
+    /// Link ids, best first; unlisted ones come last.
+    pub networks: Vec<String>,
+    pub relaxed: bool,
+    /// A new value asks for a rematch.
+    pub reorders: u64,
+}
+
+/// The `.conf` files in `dir`. A missing folder means VPN mode is off; any
+/// other read error is an error so an unreadable folder never turns it off.
+pub fn pool_configs(dir: &Path) -> io::Result<Vec<PoolConfig>> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -56,9 +82,14 @@ pub fn configs(dir: &Path) -> io::Result<Vec<(String, PathBuf)>> {
         let Some(stem) = path.file_stem() else {
             continue;
         };
-        configs.push((stem.to_string_lossy().into_owned(), path));
+        let modified = entry.metadata().ok().and_then(|meta| meta.modified().ok());
+        configs.push(PoolConfig {
+            name: stem.to_string_lossy().into_owned(),
+            path,
+            modified,
+        });
     }
-    configs.sort_by(|a, b| a.0.cmp(&b.0));
+    configs.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(configs)
 }
 
@@ -69,53 +100,175 @@ fn read_error(dir: &Path, err: io::Error) -> io::Error {
     )
 }
 
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+struct StartRequest {
+    config: PoolConfig,
+    info: LinkInfo,
+    adapter: String,
+    index: u32,
+}
+
+struct Started<H> {
+    if_index: u32,
+    ipv4: Ipv4Addr,
+    handle: H,
+}
+
+trait TunnelOps: Send + Sync + 'static {
+    type Handle: Send + 'static;
+    fn start(&self, request: StartRequest)
+        -> BoxFuture<'static, io::Result<Started<Self::Handle>>>;
+    fn stop(&self, handle: Self::Handle) -> BoxFuture<'static, ()>;
+}
+
+#[derive(Clone)]
+struct RealTunnels {
+    dns: Option<Arc<DnsGuard>>,
+}
+
+impl RealTunnels {
+    fn new(dns: Option<Arc<DnsGuard>>) -> RealTunnels {
+        RealTunnels { dns }
+    }
+}
+
+struct RealTunnel {
+    stop: watch::Sender<bool>,
+    tasks: Vec<JoinHandle<()>>,
+    _route: Route,
+    permit: Option<DnsPermit>,
+    dns: Option<Arc<DnsGuard>>,
+}
+
+impl RealTunnel {
+    async fn stop(mut self) {
+        let _ = self.stop.send(true);
+        for task in self.tasks.drain(..) {
+            let _ = task.await;
+        }
+        if let (Some(dns), Some(permit)) = (self.dns.take(), self.permit.take()) {
+            dns.revoke(permit);
+        }
+    }
+}
+
+impl Drop for RealTunnel {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+        for task in self.tasks.drain(..) {
+            task.abort();
+        }
+        if let (Some(dns), Some(permit)) = (self.dns.take(), self.permit.take()) {
+            dns.revoke(permit);
+        }
+    }
+}
+
+impl TunnelOps for RealTunnels {
+    type Handle = RealTunnel;
+
+    fn start(&self, request: StartRequest) -> BoxFuture<'static, io::Result<Started<RealTunnel>>> {
+        let dns = self.dns.clone();
+        Box::pin(async move { start_real(request, dns).await })
+    }
+
+    fn stop(&self, handle: RealTunnel) -> BoxFuture<'static, ()> {
+        Box::pin(async move { handle.stop().await })
+    }
+}
+
+async fn start_real(
+    request: StartRequest,
+    dns: Option<Arc<DnsGuard>>,
+) -> io::Result<Started<RealTunnel>> {
+    let StartRequest {
+        config: pool,
+        info,
+        adapter,
+        index,
+    } = request;
+    let wg = read_config(&pool.path)
+        .map_err(|reason| io::Error::other(format!("Config error: {reason}")))?;
+    let ipv4 = wg.address;
+    let (stop, stop_rx) = watch::channel(false);
+    let (if_index, route, tasks) = tunnel(&info, wg, adapter, index, stop_rx).await?;
+    let permit = match &dns {
+        Some(guard) => match guard.permit(if_index) {
+            Ok(permit) => Some(permit),
+            Err(err) => {
+                for task in tasks {
+                    task.abort();
+                    let _ = task.await;
+                }
+                return Err(io::Error::other(format!(
+                    "Couldn't allow DNS through the tunnel: {err}"
+                )));
+            }
+        },
+        None => None,
+    };
+    Ok(Started {
+        if_index,
+        ipv4,
+        handle: RealTunnel {
+            stop,
+            tasks,
+            _route: route,
+            permit,
+            dns,
+        },
+    })
+}
+
 pub struct Vpn {
     links: Option<Arc<Links>>,
+    dns: Option<Arc<DnsGuard>>,
     stop: watch::Sender<bool>,
-    routes: Vec<Route>,
-    tasks: Vec<JoinHandle<()>>,
-    dns: Option<DnsGuard>,
+    config: watch::Sender<VpnConfig>,
+    manager: Option<JoinHandle<()>>,
 }
 
 impl Vpn {
-    fn new(links: &Arc<Links>) -> Vpn {
+    fn new(links: &Arc<Links>, config: VpnConfig) -> Vpn {
         Vpn {
             links: Some(links.clone()),
-            stop: watch::channel(false).0,
-            routes: Vec::new(),
-            tasks: Vec::new(),
             dns: None,
+            stop: watch::channel(false).0,
+            config: watch::channel(config).0,
+            manager: None,
         }
     }
 
     /// Allows DNS through the MultiPath adapter's interface.
     pub fn permit_dns(&self, if_index: u32) -> io::Result<()> {
         match &self.dns {
-            Some(dns) => dns.permit(if_index),
+            Some(dns) => dns.permit(if_index).map(|_| ()),
             None => Ok(()),
         }
     }
 
-    /// Stops the tunnels and waits for their adapters to go before links
-    /// send directly again.
+    pub fn set_config(&self, config: VpnConfig) {
+        self.config.send_replace(config);
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.manager
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+    }
+
+    /// Ends the manager, which stops all tunnels, then restores the policy.
     pub async fn stop(mut self) {
         let _ = self.stop.send(true);
-        while let Some(task) = self.tasks.pop() {
+        if let Some(task) = self.manager.take() {
             let _ = task.await;
         }
         self.restore();
         log::info!("VPN stopped");
     }
 
-    fn shutdown(&mut self) {
-        let _ = self.stop.send(true);
-        for task in self.tasks.drain(..) {
-            task.abort();
-        }
-    }
-
     fn restore(&mut self) {
-        self.routes.clear();
         if let Some(links) = self.links.take() {
             links.set_egress_policy(EgressPolicy::default());
         }
@@ -125,105 +278,470 @@ impl Vpn {
 
 impl Drop for Vpn {
     fn drop(&mut self) {
-        self.shutdown();
+        let _ = self.stop.send(true);
+        if let Some(task) = self.manager.take() {
+            task.abort();
+        }
         self.restore();
     }
 }
 
-/// Applies the egress policy, blocks DNS outside MultiPath's adapters, then
-/// starts a tunnel for every present network with a config file. One bad
-/// config, unmatched name or failed adapter leaves only that network
-/// blocked and is logged without its contents.
-pub async fn start(
-    configs: Vec<(String, PathBuf)>,
-    relaxed: bool,
-    links: &Arc<Links>,
-) -> io::Result<Vpn> {
-    start_with(configs, relaxed, links, || DnsGuard::block().map(Some)).await
+pub async fn start(config: VpnConfig, links: &Arc<Links>, router: &Arc<Router>) -> io::Result<Vpn> {
+    start_managed(
+        config,
+        links,
+        router,
+        || DnsGuard::block().map(Some),
+        RealTunnels::new,
+    )
+    .await
 }
 
-/// `block_dns` is a parameter because the real guard needs administrator
-/// rights, which tests don't have.
-async fn start_with(
-    configs: Vec<(String, PathBuf)>,
-    relaxed: bool,
+async fn start_managed<O: TunnelOps>(
+    config: VpnConfig,
     links: &Arc<Links>,
+    router: &Arc<Router>,
     block_dns: impl FnOnce() -> io::Result<Option<DnsGuard>>,
+    make_ops: impl FnOnce(Option<Arc<DnsGuard>>) -> O,
 ) -> io::Result<Vpn> {
     links.set_egress_policy(EgressPolicy {
-        default: if relaxed {
-            Egress::Direct
-        } else {
-            Egress::Blocked
-        },
-        tunnelled: configs.iter().map(|(name, _)| name.clone()).collect(),
+        default: Egress::Blocked,
         dns_needs_tunnel: true,
     });
-    let mut vpn = Vpn::new(links);
-    vpn.dns = block_dns()
-        .map_err(|err| io::Error::new(err.kind(), format!("blocking DNS for VPN mode: {err}")))?;
-    add_tunnels(configs, links, &mut vpn).await;
+    let mut vpn = Vpn::new(links, config);
+    let guard = block_dns()
+        .map_err(|err| io::Error::new(err.kind(), format!("blocking DNS for VPN mode: {err}")))?
+        .map(Arc::new);
+    vpn.dns = guard.clone();
+    let ops = make_ops(guard);
+    let stop = vpn.stop.subscribe();
+    let config_rx = vpn.config.subscribe();
+    let manager = Manager::new(links.clone(), router.clone(), ops, config_rx, stop);
+    vpn.manager = Some(tokio::spawn(manager.run()));
     Ok(vpn)
 }
 
-async fn add_tunnels(configs: Vec<(String, PathBuf)>, links: &Arc<Links>, vpn: &mut Vpn) {
-    let stop_rx = vpn.stop.subscribe();
-    let present = links.present();
-    let present_names: Vec<String> = present.iter().map(|link| link.info().name).collect();
-    let mut next_adapter = 0u32;
-    let mut next_index = 1u32;
+struct Running<H> {
+    config: PoolConfig,
+    handle: H,
+    slot: u32,
+    epoch: u64,
+    down_since: Option<tokio::time::Instant>,
+}
 
-    for (name, path) in configs {
-        let Some(link) = present
-            .iter()
-            .find(|link| link.info().name.eq_ignore_ascii_case(&name))
-        else {
-            log::warn!(
-                "{}: no present network named \"{name}\" (present: {})",
-                path.display(),
-                present_names.join(", ")
-            );
-            continue;
-        };
-        let config = match read_config(&path) {
-            Ok(config) => config,
-            Err(reason) => {
-                let error = format!("Config error: {reason}");
-                log::warn!("{}: {error}", path.display());
-                link.set_vpn_error(Some(error));
-                continue;
-            }
-        };
-        let adapter_name = format!("{VPN_TUN_PREFIX}{next_adapter}");
-        next_adapter += 1;
-        let index = next_index;
-        next_index += 1;
-        let ipv4 = config.address;
-        match tunnel(link, config, adapter_name, index, stop_rx.clone()).await {
-            Ok((if_index, route, tasks)) => {
-                if let Err(err) = vpn.permit_dns(if_index) {
-                    let error = format!("Couldn't allow DNS through the tunnel: {err}");
-                    log::warn!("{}: {error}", path.display());
-                    link.set_vpn_error(Some(error));
-                    for task in tasks {
-                        task.abort();
-                        let _ = task.await;
-                    }
-                    continue;
-                }
-                link.set_egress(Egress::Tunnel { if_index, ipv4 });
-                link.set_vpn_error(None);
-                vpn.routes.push(route);
-                vpn.tasks.extend(tasks);
-                log::info!("{}: tunnel up on interface {if_index}", link.id);
-            }
-            Err(err) => {
-                let error = format!("Couldn't start the tunnel: {err}");
-                log::warn!("{}: {error}", path.display());
-                link.set_vpn_error(Some(error));
-            }
+struct Manager<O: TunnelOps> {
+    links: Arc<Links>,
+    router: Arc<Router>,
+    ops: Arc<O>,
+    config_rx: watch::Receiver<VpnConfig>,
+    stop: watch::Receiver<bool>,
+    held: HashMap<String, String>,
+    running: HashMap<String, Running<O::Handle>>,
+    managed_epochs: HashMap<String, u64>,
+    failed: HashMap<(String, String), tokio::time::Instant>,
+    known_configs: HashMap<String, Option<SystemTime>>,
+    last_reorders: Option<u64>,
+    slots: HashSet<u32>,
+    next_index: u32,
+}
+
+impl<O: TunnelOps> Manager<O> {
+    fn new(
+        links: Arc<Links>,
+        router: Arc<Router>,
+        ops: O,
+        config_rx: watch::Receiver<VpnConfig>,
+        stop: watch::Receiver<bool>,
+    ) -> Manager<O> {
+        Manager {
+            links,
+            router,
+            ops: Arc::new(ops),
+            config_rx,
+            stop,
+            held: HashMap::new(),
+            running: HashMap::new(),
+            managed_epochs: HashMap::new(),
+            failed: HashMap::new(),
+            known_configs: HashMap::new(),
+            last_reorders: None,
+            slots: HashSet::new(),
+            next_index: 1,
         }
     }
+
+    fn stopping(&self) -> bool {
+        *self.stop.borrow()
+    }
+
+    async fn run(mut self) {
+        loop {
+            if self.stopping() {
+                break;
+            }
+            let restart = self.pass().await;
+            if self.stopping() {
+                break;
+            }
+            if restart {
+                continue;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(TICK) => {}
+                changed = self.config_rx.changed() => if changed.is_err() { break },
+                changed = self.stop.changed() => if changed.is_err() { break },
+            }
+        }
+        self.shutdown().await;
+    }
+
+    async fn shutdown(&mut self) {
+        let mut tasks = JoinSet::new();
+        for (_, run) in self.running.drain() {
+            let ops = self.ops.clone();
+            tasks.spawn(async move {
+                ops.stop(run.handle).await;
+            });
+        }
+        while tasks.join_next().await.is_some() {}
+        self.slots.clear();
+    }
+
+    fn free_slot(&self) -> u32 {
+        let mut slot = 0;
+        while self.slots.contains(&slot) {
+            slot += 1;
+        }
+        slot
+    }
+
+    async fn pass(&mut self) -> bool {
+        if self.stopping() {
+            return true;
+        }
+        let config = self.config_rx.borrow_and_update().clone();
+        let now = tokio::time::Instant::now();
+
+        let mut present_modified = HashMap::new();
+        let mut replaced = HashSet::new();
+        for cfg in &config.configs {
+            if self.known_configs.get(&cfg.name) != Some(&cfg.modified) {
+                self.failed.retain(|(_, name), _| name != &cfg.name);
+                replaced.insert(cfg.name.clone());
+            }
+            present_modified.insert(cfg.name.clone(), cfg.modified);
+        }
+        self.failed
+            .retain(|(_, name), _| present_modified.contains_key(name));
+        self.failed
+            .retain(|_, at| now.duration_since(*at) < RETRY_AFTER);
+        self.known_configs = present_modified;
+
+        let all_links = self.links.all();
+        let mut active = Vec::new();
+        for link in &all_links {
+            if link.info().present && self.router.enabled(&link.id) {
+                active.push(link.id.clone());
+            }
+        }
+        let networks = assign::ordered(&config.networks, &active);
+        let config_names: Vec<String> = config.configs.iter().map(|c| c.name.clone()).collect();
+
+        for link in &all_links {
+            if let Some(expected) = self.managed_epochs.get(&link.id).copied() {
+                if link.epoch() != expected {
+                    self.managed_epochs.remove(&link.id);
+                    self.failed.retain(|(network, _), _| network != &link.id);
+                }
+            }
+            if !active.contains(&link.id) {
+                self.failed.retain(|(network, _), _| network != &link.id);
+            }
+        }
+
+        let mut down_failed = Vec::new();
+        for (network, run) in self.running.iter_mut() {
+            let Some(link) = all_links.iter().find(|l| &l.id == network) else {
+                continue;
+            };
+            if link.epoch() != run.epoch {
+                continue;
+            }
+            if link.health.lock().unwrap().state == HealthState::Down {
+                let since = *run.down_since.get_or_insert(now);
+                if now.duration_since(since) >= FAILOVER_AFTER {
+                    down_failed.push((network.clone(), run.config.name.clone()));
+                }
+            } else {
+                run.down_since = None;
+            }
+        }
+        for (network, config_name) in down_failed {
+            self.failed.insert((network, config_name), now);
+        }
+
+        let failing: HashSet<String> = networks
+            .iter()
+            .filter(|network| {
+                self.held.get(*network).is_some_and(|name| {
+                    self.failed
+                        .contains_key(&((*network).clone(), name.clone()))
+                })
+            })
+            .cloned()
+            .collect();
+        let failed_set: HashSet<(String, String)> = self.failed.keys().cloned().collect();
+        let rematch = self.last_reorders != Some(config.reorders);
+        let assigned = assign::assign(&Inputs {
+            networks: &networks,
+            configs: &config_names,
+            held: &self.held,
+            failing: &failing,
+            failed: &failed_set,
+            rematch,
+        });
+        self.last_reorders = Some(config.reorders);
+        self.held = assigned.clone();
+
+        for link in &all_links {
+            let note = if active.contains(&link.id) {
+                match assigned.get(&link.id) {
+                    Some(name) => {
+                        let old = link.vpn_note();
+                        let error = if old.config.as_deref() == Some(name.as_str())
+                            && !replaced.contains(name)
+                        {
+                            old.error
+                        } else {
+                            None
+                        };
+                        VpnNote {
+                            config: Some(name.clone()),
+                            error,
+                        }
+                    }
+                    None => VpnNote::default(),
+                }
+            } else {
+                VpnNote::default()
+            };
+            link.set_vpn_note(note);
+        }
+
+        let desired: HashMap<String, PoolConfig> = config
+            .configs
+            .iter()
+            .map(|c| (c.name.clone(), c.clone()))
+            .collect();
+
+        let mut stop_list = Vec::new();
+        for link in &all_links {
+            let Some(run) = self.running.get(&link.id) else {
+                continue;
+            };
+            let wanted = assigned.get(&link.id).and_then(|name| desired.get(name));
+            let same = wanted.is_some_and(|wanted| same_config(&run.config, wanted));
+            let current = link.epoch() == run.epoch;
+            let failed_pair = self
+                .failed
+                .contains_key(&(link.id.clone(), run.config.name.clone()));
+            if !(same && current && !failed_pair) {
+                stop_list.push(link.id.clone());
+            }
+        }
+
+        for network in stop_list {
+            if self.stopping() {
+                return true;
+            }
+            let Some(link) = all_links.iter().find(|l| l.id == network).cloned() else {
+                if let Some(run) = self.running.remove(&network) {
+                    let ops = self.ops.clone();
+                    ops.stop(run.handle).await;
+                    self.slots.remove(&run.slot);
+                }
+                continue;
+            };
+            let epoch = link.epoch();
+            if self.stopping() {
+                return true;
+            }
+            if let Some(new_epoch) = link.set_egress_if(epoch, Egress::Blocked) {
+                self.managed_epochs.insert(network.clone(), new_epoch);
+            }
+            let Some(run) = self.running.remove(&network) else {
+                continue;
+            };
+            let ops = self.ops.clone();
+            ops.stop(run.handle).await;
+            self.slots.remove(&run.slot);
+            if self.stopping() || self.config_rx.has_changed().unwrap_or(false) {
+                return true;
+            }
+        }
+
+        for network in &networks {
+            if !assigned.contains_key(network) || self.running.contains_key(network) {
+                continue;
+            }
+            let Some(link) = all_links.iter().find(|l| &l.id == network).cloned() else {
+                continue;
+            };
+            let current_epoch = link.epoch();
+            let already = link.egress() == Egress::Blocked
+                && self.managed_epochs.get(network).copied() == Some(current_epoch);
+            if already {
+                continue;
+            }
+            if self.stopping() {
+                return true;
+            }
+            if let Some(new_epoch) = link.set_egress_if(current_epoch, Egress::Blocked) {
+                self.managed_epochs.insert(network.clone(), new_epoch);
+            }
+        }
+
+        for network in &networks {
+            if self.stopping() || self.config_rx.has_changed().unwrap_or(false) {
+                return true;
+            }
+            let Some(name) = assigned.get(network).cloned() else {
+                continue;
+            };
+            if self.running.contains_key(network) {
+                continue;
+            }
+            let Some(pool) = desired.get(&name).cloned() else {
+                continue;
+            };
+            if self.failed.contains_key(&(network.clone(), name.clone())) {
+                continue;
+            }
+            let Some(link) = all_links.iter().find(|l| &l.id == network).cloned() else {
+                continue;
+            };
+
+            link.set_vpn_note(VpnNote {
+                config: Some(name.clone()),
+                error: None,
+            });
+            let epoch = link.epoch();
+            let info = link.info();
+            if !info.present || !self.router.enabled(&link.id) {
+                return true;
+            }
+            if self.stopping() || self.config_rx.has_changed().unwrap_or(false) {
+                return true;
+            }
+            let slot = self.free_slot();
+            self.slots.insert(slot);
+            let index = self.next_index;
+            self.next_index += 1;
+            let request = StartRequest {
+                config: pool.clone(),
+                info,
+                adapter: format!("{VPN_TUN_PREFIX}{slot}"),
+                index,
+            };
+            let ops = self.ops.clone();
+            let started = ops.start(request).await;
+            match started {
+                Err(err) => {
+                    self.slots.remove(&slot);
+                    if self.stopping() || self.config_rx.has_changed().unwrap_or(false) {
+                        return true;
+                    }
+                    let reason = format!("Couldn't start the tunnel: {err}");
+                    log::warn!("{}: {reason}", network);
+                    self.failed
+                        .insert((network.clone(), name.clone()), tokio::time::Instant::now());
+                    link.set_vpn_note(VpnNote {
+                        config: Some(name.clone()),
+                        error: Some(reason),
+                    });
+                }
+                Ok(Started {
+                    if_index,
+                    ipv4,
+                    handle,
+                }) => {
+                    if self.stopping() {
+                        let ops = self.ops.clone();
+                        ops.stop(handle).await;
+                        self.slots.remove(&slot);
+                        return true;
+                    }
+                    let applied = link.set_egress_if(epoch, Egress::Tunnel { if_index, ipv4 });
+                    if self.stopping() {
+                        let ops = self.ops.clone();
+                        ops.stop(handle).await;
+                        self.slots.remove(&slot);
+                        return true;
+                    }
+                    match applied {
+                        Some(new_epoch) => {
+                            self.managed_epochs.insert(network.clone(), new_epoch);
+                            self.running.insert(
+                                network.clone(),
+                                Running {
+                                    config: pool,
+                                    handle,
+                                    slot,
+                                    epoch: new_epoch,
+                                    down_since: None,
+                                },
+                            );
+                            link.set_vpn_note(VpnNote {
+                                config: Some(name.clone()),
+                                error: None,
+                            });
+                            log::info!("{}: tunnel up on interface {if_index}", network);
+                        }
+                        None => {
+                            let ops = self.ops.clone();
+                            ops.stop(handle).await;
+                            self.slots.remove(&slot);
+                            return true;
+                        }
+                    }
+                    if self.stopping() || self.config_rx.has_changed().unwrap_or(false) {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        if self.stopping() || self.config_rx.has_changed().unwrap_or(false) {
+            return true;
+        }
+        for link in &all_links {
+            if assigned.contains_key(&link.id) {
+                continue;
+            }
+            let wanted = if config.relaxed && active.contains(&link.id) {
+                Egress::Direct
+            } else {
+                Egress::Blocked
+            };
+            let current_epoch = link.epoch();
+            if link.egress() == wanted
+                && self.managed_epochs.get(&link.id).copied() == Some(current_epoch)
+            {
+                continue;
+            }
+            if self.stopping() {
+                return true;
+            }
+            if let Some(new_epoch) = link.set_egress_if(current_epoch, wanted) {
+                self.managed_epochs.insert(link.id.clone(), new_epoch);
+            }
+        }
+        false
+    }
+}
+
+fn same_config(a: &PoolConfig, b: &PoolConfig) -> bool {
+    a.name == b.name && a.modified == b.modified
 }
 
 fn read_config(path: &Path) -> Result<WgConfig, String> {
@@ -251,7 +769,7 @@ fn create_adapter(
 /// Creates the tunnel adapter, route, outer socket and pump, returning
 /// everything that must stay alive for the tunnel to keep working.
 async fn tunnel(
-    link: &Link,
+    info: &LinkInfo,
     config: WgConfig,
     adapter_name: String,
     index: u32,
@@ -268,7 +786,7 @@ async fn tunnel(
     let route =
         Route::add_with_metric(if_index, IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0, ROUTE_METRIC)?;
     // The encrypted socket leaves through the real card, never the tunnel.
-    let socket = dial::udp(&link.info(), false)?;
+    let socket = dial::udp(info, false)?;
     socket.connect(config.endpoint).await?;
     let tunn = Tunn::new(
         StaticSecret::from(config.private_key),
@@ -348,65 +866,945 @@ async fn write_adapter(
 
 #[cfg(test)]
 mod tests {
-    use super::{configs, start_with};
-    use crate::net::links::{Egress, Link, LinkInfo, Links};
+    use super::*;
+    use crate::net::balancer::{LinkPolicy, Policy};
+    use crate::net::links::{Egress, HealthState, Link, LinkInfo, Links};
+    use crate::net::router::Router;
+    use std::collections::{HashMap, HashSet};
     use std::fs;
     use std::net::Ipv4Addr;
     use std::path::PathBuf;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, UNIX_EPOCH};
+    use tokio::sync::Notify;
 
     fn temp_dir(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("multipath-vpn-{}-{name}", std::process::id()))
     }
 
-    async fn start_without_dns(
-        configs: Vec<(String, PathBuf)>,
-        relaxed: bool,
+    fn test_info(name: &str, index: u32, ipv4: Ipv4Addr, present: bool) -> LinkInfo {
+        LinkInfo {
+            if_index: index,
+            name: name.into(),
+            description: String::new(),
+            kind: "wifi",
+            ipv4: Some(ipv4),
+            ipv6: None,
+            gateway: None,
+            speed_bps: None,
+            present,
+        }
+    }
+
+    fn test_links(names: &[&str]) -> Arc<Links> {
+        let list = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                Arc::new(Link::new(
+                    (*name).into(),
+                    test_info(
+                        name,
+                        i as u32 + 1,
+                        Ipv4Addr::new(192, 168, 1, (i + 2) as u8),
+                        true,
+                    ),
+                ))
+            })
+            .collect();
+        Arc::new(Links::from_list(list))
+    }
+
+    fn found(entries: &[(&str, u32, Ipv4Addr, bool)]) -> Vec<(String, LinkInfo)> {
+        entries
+            .iter()
+            .map(|(name, index, ipv4, present)| {
+                ((*name).to_owned(), test_info(name, *index, *ipv4, *present))
+            })
+            .collect()
+    }
+
+    fn test_configs(names: &[&str]) -> Vec<PoolConfig> {
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| PoolConfig {
+                name: (*name).into(),
+                path: PathBuf::from(format!("{name}.conf")),
+                modified: Some(UNIX_EPOCH + Duration::from_secs(i as u64 + 1)),
+            })
+            .collect()
+    }
+
+    fn vpn_config(networks: &[&str], configs: &[&str], relaxed: bool) -> VpnConfig {
+        VpnConfig {
+            configs: test_configs(configs),
+            networks: networks.iter().map(|s| (*s).to_owned()).collect(),
+            relaxed,
+            reorders: 0,
+        }
+    }
+
+    fn router(links: &Arc<Links>) -> Arc<Router> {
+        Arc::new(Router::new(links.clone(), Policy::default()))
+    }
+
+    fn disable(router: &Router, id: &str) {
+        let mut policy = Policy::default();
+        policy.links.insert(
+            id.to_owned(),
+            LinkPolicy {
+                enabled: false,
+                weight: 5,
+            },
+        );
+        router.set_policy(policy);
+    }
+
+    async fn wait_until(mut cond: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if cond() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("condition was not reached");
+    }
+
+    #[derive(Clone)]
+    struct Gate {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    impl Gate {
+        async fn enter(&self) {
+            self.entered.notified().await;
+        }
+
+        fn release(&self) {
+            self.release.notify_one();
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Fake {
+        state: Arc<FakeState>,
+    }
+
+    #[derive(Default)]
+    struct FakeState {
+        inner: Mutex<FakeInner>,
+        start_gates: Mutex<HashMap<String, Gate>>,
+        stop_gates: Mutex<HashMap<String, Gate>>,
+        panics: Mutex<HashSet<String>>,
+    }
+
+    #[derive(Default)]
+    struct FakeInner {
+        active: HashSet<String>,
+        stopping: HashSet<String>,
+        starts: Vec<StartRecord>,
+        stop_starts: Vec<String>,
+        stops: Vec<String>,
+        violations: Vec<String>,
+        fail: HashSet<String>,
+        next_if: u32,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct StartRecord {
+        network: String,
+        config: String,
+        adapter: String,
+        index: u32,
+    }
+
+    struct FakeTunnel {
+        name: String,
+    }
+
+    impl Fake {
+        fn new() -> Fake {
+            Fake::default()
+        }
+
+        fn gate_start(&self, config: &str) -> Gate {
+            let gate = Gate {
+                entered: Arc::new(Notify::new()),
+                release: Arc::new(Notify::new()),
+            };
+            self.state
+                .start_gates
+                .lock()
+                .unwrap()
+                .insert(config.to_owned(), gate.clone());
+            gate
+        }
+
+        fn gate_stop(&self, config: &str) -> Gate {
+            let gate = Gate {
+                entered: Arc::new(Notify::new()),
+                release: Arc::new(Notify::new()),
+            };
+            self.state
+                .stop_gates
+                .lock()
+                .unwrap()
+                .insert(config.to_owned(), gate.clone());
+            gate
+        }
+
+        fn fail_start(&self, config: &str) {
+            self.state
+                .inner
+                .lock()
+                .unwrap()
+                .fail
+                .insert(config.to_owned());
+        }
+
+        fn unfail_start(&self, config: &str) {
+            self.state.inner.lock().unwrap().fail.remove(config);
+        }
+
+        fn panic_start(&self, config: &str) {
+            self.state.panics.lock().unwrap().insert(config.to_owned());
+        }
+
+        fn starts(&self) -> Vec<StartRecord> {
+            self.state.inner.lock().unwrap().starts.clone()
+        }
+
+        fn starts_of(&self, config: &str) -> usize {
+            self.starts().iter().filter(|s| s.config == config).count()
+        }
+
+        fn start_on(&self, network: &str, config: &str) -> usize {
+            self.starts()
+                .iter()
+                .filter(|s| s.network == network && s.config == config)
+                .count()
+        }
+
+        fn stop_starts(&self) -> Vec<String> {
+            self.state.inner.lock().unwrap().stop_starts.clone()
+        }
+
+        fn stops(&self) -> Vec<String> {
+            self.state.inner.lock().unwrap().stops.clone()
+        }
+
+        fn active(&self) -> HashSet<String> {
+            self.state.inner.lock().unwrap().active.clone()
+        }
+
+        fn violations(&self) -> Vec<String> {
+            self.state.inner.lock().unwrap().violations.clone()
+        }
+    }
+
+    impl TunnelOps for Fake {
+        type Handle = FakeTunnel;
+
+        fn start(
+            &self,
+            request: StartRequest,
+        ) -> BoxFuture<'static, io::Result<Started<Self::Handle>>> {
+            let state = self.state.clone();
+            Box::pin(async move {
+                let name = request.config.name.clone();
+                let gate = state.start_gates.lock().unwrap().remove(&name);
+                if let Some(gate) = gate {
+                    gate.entered.notify_one();
+                    gate.release.notified().await;
+                }
+                if state.panics.lock().unwrap().contains(&name) {
+                    panic!("fake tunnel panic");
+                }
+                let mut inner = state.inner.lock().unwrap();
+                inner.starts.push(StartRecord {
+                    network: request.info.name.clone(),
+                    config: name.clone(),
+                    adapter: request.adapter.clone(),
+                    index: request.index,
+                });
+                if inner.fail.contains(&name) {
+                    return Err(io::Error::other("fake tunnel failed"));
+                }
+                if inner.active.contains(&name) || inner.stopping.contains(&name) {
+                    inner
+                        .violations
+                        .push(format!("{name} started while still running or stopping"));
+                }
+                inner.active.insert(name.clone());
+                inner.next_if += 1;
+                let if_index = inner.next_if;
+                Ok(Started {
+                    if_index,
+                    ipv4: Ipv4Addr::new(10, 99, 0, if_index as u8),
+                    handle: FakeTunnel { name },
+                })
+            })
+        }
+
+        fn stop(&self, handle: Self::Handle) -> BoxFuture<'static, ()> {
+            let state = self.state.clone();
+            Box::pin(async move {
+                let name = handle.name;
+                {
+                    let mut inner = state.inner.lock().unwrap();
+                    inner.stop_starts.push(name.clone());
+                    inner.stopping.insert(name.clone());
+                }
+                let gate = state.stop_gates.lock().unwrap().remove(&name);
+                if let Some(gate) = gate {
+                    gate.entered.notify_one();
+                    gate.release.notified().await;
+                }
+                let mut inner = state.inner.lock().unwrap();
+                inner.stopping.remove(&name);
+                inner.active.remove(&name);
+                inner.stops.push(name);
+            })
+        }
+    }
+
+    async fn start_fake(
+        config: VpnConfig,
         links: &Arc<Links>,
-    ) -> super::Vpn {
-        start_with(configs, relaxed, links, || Ok(None))
+        router: &Arc<Router>,
+        fake: &Fake,
+    ) -> Vpn {
+        start_managed(config, links, router, || Ok(None), |_| fake.clone())
             .await
             .unwrap()
     }
 
-    fn test_links(names: &[&str]) -> Arc<Links> {
-        Arc::new(Links::from_list(
-            names
+    #[tokio::test(start_paused = true)]
+    async fn swapping_a_network_leaves_the_others_alone() {
+        let links = test_links(&["A", "B"]);
+        let router = router(&links);
+        let fake = Fake::new();
+        let vpn = start_fake(
+            vpn_config(&["A", "B"], &["c1", "c2"], false),
+            &links,
+            &router,
+            &fake,
+        )
+        .await;
+        wait_until(|| fake.active().contains("c1") && fake.active().contains("c2")).await;
+        let a = links.get("A").unwrap();
+        let a_epoch = a.epoch();
+        assert_eq!(fake.start_on("A", "c1"), 1);
+
+        links.refresh_with(found(&[
+            ("A", 1, Ipv4Addr::new(192, 168, 1, 2), true),
+            ("C", 3, Ipv4Addr::new(192, 168, 1, 4), true),
+        ]));
+        wait_until(|| fake.start_on("C", "c2") == 1).await;
+        assert_eq!(a.epoch(), a_epoch);
+        assert_eq!(fake.start_on("A", "c1"), 1);
+        assert!(!fake.stop_starts().contains(&"c1".to_owned()));
+        assert!(fake.stops().contains(&"c2".to_owned()));
+        assert!(fake.violations().is_empty(), "{:?}", fake.violations());
+        vpn.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_network_that_leaves_while_starting_frees_its_config() {
+        let links = test_links(&["A", "B"]);
+        let router = router(&links);
+        let fake = Fake::new();
+        let gate = fake.gate_start("c1");
+        let vpn = start_fake(
+            vpn_config(&["A", "B"], &["c1"], false),
+            &links,
+            &router,
+            &fake,
+        )
+        .await;
+        gate.enter().await;
+        links.refresh_with(found(&[("B", 2, Ipv4Addr::new(192, 168, 1, 3), true)]));
+        gate.release();
+
+        wait_until(|| fake.start_on("B", "c1") == 1 && fake.active().contains("c1")).await;
+        assert_eq!(fake.start_on("A", "c1"), 1);
+        assert_eq!(fake.stops().iter().filter(|name| *name == "c1").count(), 1);
+        assert_eq!(links.get("A").unwrap().egress(), Egress::Blocked);
+        assert!(fake.violations().is_empty(), "{:?}", fake.violations());
+        vpn.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relaxed_never_sends_a_new_network_directly_while_a_spare_exists() {
+        let links = test_links(&["A"]);
+        let router = router(&links);
+        let fake = Fake::new();
+        let vpn = start_fake(
+            vpn_config(&["A", "B"], &["c1", "c2"], true),
+            &links,
+            &router,
+            &fake,
+        )
+        .await;
+        wait_until(|| fake.active().contains("c1")).await;
+
+        let gate = fake.gate_start("c2");
+        links.refresh_with(found(&[
+            ("A", 1, Ipv4Addr::new(192, 168, 1, 2), true),
+            ("B", 2, Ipv4Addr::new(192, 168, 1, 3), true),
+        ]));
+        let b = links.get("B").unwrap();
+        assert_eq!(b.egress(), Egress::Blocked);
+        gate.enter().await;
+        assert_eq!(b.egress(), Egress::Blocked);
+        gate.release();
+
+        wait_until(|| fake.start_on("B", "c2") == 1 && fake.active().contains("c2")).await;
+        assert!(matches!(b.egress(), Egress::Tunnel { .. }));
+        assert!(fake.violations().is_empty(), "{:?}", fake.violations());
+        vpn.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_direct_network_is_blocked_before_its_tunnel_starts() {
+        let links = test_links(&["A", "B"]);
+        let router = router(&links);
+        let fake = Fake::new();
+        let vpn = start_fake(
+            vpn_config(&["A", "B"], &["c1"], true),
+            &links,
+            &router,
+            &fake,
+        )
+        .await;
+        let b = links.get("B").unwrap();
+        wait_until(|| fake.active().contains("c1") && b.egress() == Egress::Direct).await;
+        assert_eq!(fake.starts()[0].network, "A");
+
+        let gate = fake.gate_start("c1");
+        let mut cfg = vpn_config(&["B", "A"], &["c1"], true);
+        cfg.reorders = 1;
+        vpn.set_config(cfg);
+        gate.enter().await;
+        assert_eq!(b.egress(), Egress::Blocked);
+        gate.release();
+
+        wait_until(|| fake.start_on("B", "c1") == 1 && matches!(b.egress(), Egress::Tunnel { .. }))
+            .await;
+        assert_eq!(fake.start_on("A", "c1"), 1);
+        assert!(fake.violations().is_empty(), "{:?}", fake.violations());
+        vpn.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_address_change_restarts_only_that_tunnel() {
+        let links = test_links(&["A", "B"]);
+        let router = router(&links);
+        let fake = Fake::new();
+        let vpn = start_fake(
+            vpn_config(&["A", "B"], &["c1", "c2"], false),
+            &links,
+            &router,
+            &fake,
+        )
+        .await;
+        wait_until(|| fake.active().contains("c1") && fake.active().contains("c2")).await;
+        let a = links.get("A").unwrap();
+        let b = links.get("B").unwrap();
+        let a_epoch = a.epoch();
+        let b_epoch = b.epoch();
+
+        links.refresh_with(found(&[
+            ("A", 1, Ipv4Addr::new(192, 168, 1, 9), true),
+            ("B", 2, Ipv4Addr::new(192, 168, 1, 3), true),
+        ]));
+        wait_until(|| fake.start_on("A", "c1") == 2 && fake.active().contains("c1")).await;
+        assert!(a.epoch() > a_epoch);
+        assert!(matches!(a.egress(), Egress::Tunnel { .. }));
+        assert_eq!(b.epoch(), b_epoch);
+        assert_eq!(fake.start_on("B", "c2"), 1);
+        assert!(!fake.stop_starts().contains(&"c2".to_owned()));
+        assert_eq!(fake.stops().iter().filter(|name| *name == "c1").count(), 1);
+        assert!(fake.violations().is_empty(), "{:?}", fake.violations());
+        vpn.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_config_moves_to_a_spare_after_20_seconds() {
+        let links = test_links(&["A"]);
+        let router = router(&links);
+        let fake = Fake::new();
+        let vpn = start_fake(
+            vpn_config(&["A"], &["c1", "c2"], false),
+            &links,
+            &router,
+            &fake,
+        )
+        .await;
+        wait_until(|| fake.active().contains("c1")).await;
+        let a = links.get("A").unwrap();
+        a.record_failure();
+        a.record_failure();
+        assert_eq!(a.health.lock().unwrap().state, HealthState::Down);
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_secs(18)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(fake.start_on("A", "c2"), 0);
+        assert!(fake.active().contains("c1"));
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        wait_until(|| fake.start_on("A", "c2") == 1 && fake.active().contains("c2")).await;
+        assert_eq!(fake.stops().iter().filter(|name| *name == "c1").count(), 1);
+        assert!(fake.violations().is_empty(), "{:?}", fake.violations());
+        vpn.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dead_network_doesnt_cycle_through_spares() {
+        let links = test_links(&["A"]);
+        let router = router(&links);
+        let fake = Fake::new();
+        for name in ["c1", "c2", "c3"] {
+            fake.fail_start(name);
+        }
+        let vpn = start_fake(
+            vpn_config(&["A"], &["c1", "c2", "c3"], false),
+            &links,
+            &router,
+            &fake,
+        )
+        .await;
+        wait_until(|| fake.starts_of("c3") == 1).await;
+        let a = links.get("A").unwrap();
+        wait_until(|| a.vpn_note().error.is_some()).await;
+        assert_eq!(fake.starts().len(), 3);
+        assert_eq!(a.egress(), Egress::Blocked);
+        assert_eq!(a.vpn_note().config.as_deref(), Some("c3"));
+
+        for _ in 0..120 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(fake.starts().len(), 3);
+
+        tokio::time::advance(Duration::from_secs(200)).await;
+        wait_until(|| fake.starts().len() > 3).await;
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+        }
+        let after = fake.starts().len();
+        assert!(after <= 6, "too many retries: {after}");
+        assert!(fake.violations().is_empty(), "{:?}", fake.violations());
+        vpn.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replaced_file_restarts_its_tunnel() {
+        let links = test_links(&["A"]);
+        let router = router(&links);
+        let fake = Fake::new();
+        let mut cfg = vpn_config(&["A"], &["c1"], false);
+        let vpn = start_fake(cfg.clone(), &links, &router, &fake).await;
+        wait_until(|| fake.active().contains("c1")).await;
+        let a = links.get("A").unwrap();
+        let epoch = a.epoch();
+
+        cfg.configs[0].modified = Some(UNIX_EPOCH + Duration::from_secs(99));
+        vpn.set_config(cfg);
+        wait_until(|| fake.start_on("A", "c1") == 2 && fake.active().contains("c1")).await;
+        assert_eq!(
+            fake.stop_starts()
                 .iter()
-                .map(|name| {
-                    Arc::new(Link::new(
-                        (*name).into(),
-                        LinkInfo {
-                            if_index: 1,
-                            name: (*name).into(),
-                            description: String::new(),
-                            kind: "wifi",
-                            ipv4: Some(Ipv4Addr::new(192, 168, 1, 2)),
-                            ipv6: None,
-                            gateway: None,
-                            speed_bps: None,
-                            present: true,
-                        },
-                    ))
-                })
-                .collect(),
-        ))
+                .filter(|name| *name == "c1")
+                .count(),
+            1
+        );
+        assert_ne!(a.epoch(), epoch);
+        assert!(fake.violations().is_empty(), "{:?}", fake.violations());
+        vpn.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replaced_file_clears_its_failed_pairs() {
+        let links = test_links(&["A"]);
+        let router = router(&links);
+        let fake = Fake::new();
+        fake.fail_start("c1");
+        let mut cfg = vpn_config(&["A"], &["c1"], false);
+        let vpn = start_fake(cfg.clone(), &links, &router, &fake).await;
+        let a = links.get("A").unwrap();
+        wait_until(|| a.vpn_note().error.is_some()).await;
+        assert_eq!(fake.starts_of("c1"), 1);
+
+        fake.unfail_start("c1");
+        cfg.configs[0].modified = Some(UNIX_EPOCH + Duration::from_secs(99));
+        vpn.set_config(cfg);
+        wait_until(|| fake.starts_of("c1") == 2 && fake.active().contains("c1")).await;
+        assert!(a.vpn_note().error.is_none());
+        assert!(fake.violations().is_empty(), "{:?}", fake.violations());
+        vpn.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_key_never_runs_twice() {
+        let links = test_links(&["A", "B"]);
+        let router = router(&links);
+        let fake = Fake::new();
+        let vpn = start_fake(
+            vpn_config(&["A", "B"], &["c1"], false),
+            &links,
+            &router,
+            &fake,
+        )
+        .await;
+        wait_until(|| fake.active().contains("c1")).await;
+        assert_eq!(fake.start_on("A", "c1"), 1);
+
+        let stop_gate = fake.gate_stop("c1");
+        let mut cfg = vpn_config(&["B", "A"], &["c1"], false);
+        cfg.reorders = 1;
+        vpn.set_config(cfg);
+        stop_gate.enter().await;
+        assert_eq!(fake.start_on("B", "c1"), 0);
+        assert!(fake.active().contains("c1"));
+        stop_gate.release();
+
+        wait_until(|| fake.start_on("B", "c1") == 1 && fake.active().contains("c1")).await;
+        let record = fake
+            .starts()
+            .into_iter()
+            .find(|s| s.network == "B" && s.config == "c1")
+            .unwrap();
+        assert_eq!(record.adapter, format!("{VPN_TUN_PREFIX}0"));
+        assert_eq!(record.index, 2);
+        assert!(fake.violations().is_empty(), "{:?}", fake.violations());
+        vpn.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn changing_the_mode_touches_only_networks_without_a_config() {
+        let links = test_links(&["A", "B"]);
+        let router = router(&links);
+        let fake = Fake::new();
+        let vpn = start_fake(
+            vpn_config(&["A", "B"], &["c1"], true),
+            &links,
+            &router,
+            &fake,
+        )
+        .await;
+        let a = links.get("A").unwrap();
+        let b = links.get("B").unwrap();
+        wait_until(|| fake.active().contains("c1") && b.egress() == Egress::Direct).await;
+        let a_epoch = a.epoch();
+
+        vpn.set_config(vpn_config(&["A", "B"], &["c1"], false));
+        wait_until(|| b.egress() == Egress::Blocked).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(a.epoch(), a_epoch);
+        assert_eq!(fake.start_on("A", "c1"), 1);
+        assert!(!fake.stop_starts().contains(&"c1".to_owned()));
+
+        vpn.set_config(vpn_config(&["A", "B"], &["c1"], true));
+        wait_until(|| b.egress() == Egress::Direct).await;
+        assert_eq!(a.epoch(), a_epoch);
+        assert_eq!(fake.start_on("A", "c1"), 1);
+        assert!(fake.violations().is_empty(), "{:?}", fake.violations());
+        vpn.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_switched_off_network_gives_up_its_config() {
+        let links = test_links(&["A", "B", "C"]);
+        let router = router(&links);
+        let fake = Fake::new();
+        let vpn = start_fake(
+            vpn_config(&["A", "B", "C"], &["c1", "c2"], false),
+            &links,
+            &router,
+            &fake,
+        )
+        .await;
+        wait_until(|| fake.active().contains("c1") && fake.active().contains("c2")).await;
+        let b_epoch = links.get("B").unwrap().epoch();
+
+        disable(&router, "A");
+        wait_until(|| fake.start_on("C", "c1") == 1 && fake.active().contains("c1")).await;
+        let a = links.get("A").unwrap();
+        assert_eq!(a.egress(), Egress::Blocked);
+        assert_eq!(a.vpn_note(), VpnNote::default());
+        assert_eq!(links.get("B").unwrap().epoch(), b_epoch);
+        assert!(!fake.stop_starts().contains(&"c2".to_owned()));
+        let record = fake
+            .starts()
+            .into_iter()
+            .find(|s| s.network == "C" && s.config == "c1")
+            .unwrap();
+        assert_eq!(record.adapter, format!("{VPN_TUN_PREFIX}0"));
+        assert_eq!(record.index, 3);
+        assert!(fake.violations().is_empty(), "{:?}", fake.violations());
+        vpn.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopping_restores_direct() {
+        let links = test_links(&["A", "B"]);
+        let router = router(&links);
+        let fake = Fake::new();
+        let vpn = start_fake(
+            vpn_config(&["A", "B"], &["c1"], false),
+            &links,
+            &router,
+            &fake,
+        )
+        .await;
+        wait_until(|| fake.active().contains("c1")).await;
+        vpn.stop().await;
+        for link in links.all() {
+            assert_eq!(link.egress(), Egress::Direct);
+            assert!(link.usable());
+            assert_eq!(link.vpn_note(), VpnNote::default());
+        }
+        assert!(!links.dns_needs_tunnel());
+        assert!(fake.active().is_empty());
+        assert_eq!(fake.stops().iter().filter(|name| *name == "c1").count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopping_waits_for_tunnels_side_by_side() {
+        let links = test_links(&["A", "B"]);
+        let router = router(&links);
+        let fake = Fake::new();
+        let vpn = start_fake(
+            vpn_config(&["A", "B"], &["c1", "c2"], false),
+            &links,
+            &router,
+            &fake,
+        )
+        .await;
+        wait_until(|| fake.active().contains("c1") && fake.active().contains("c2")).await;
+        let g1 = fake.gate_stop("c1");
+        let g2 = fake.gate_stop("c2");
+        let stop = tokio::spawn(async move { vpn.stop().await });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            g1.enter().await;
+            g2.enter().await;
+        })
+        .await
+        .expect("both stops must start before either finishes");
+        g1.release();
+        g2.release();
+        stop.await.unwrap();
+        assert_eq!(links.get("A").unwrap().egress(), Egress::Direct);
+        assert_eq!(links.get("B").unwrap().egress(), Egress::Direct);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn health_leaving_down_resets_the_timer() {
+        let links = test_links(&["A"]);
+        let router = router(&links);
+        let fake = Fake::new();
+        let vpn = start_fake(
+            vpn_config(&["A"], &["c1", "c2"], false),
+            &links,
+            &router,
+            &fake,
+        )
+        .await;
+        wait_until(|| fake.active().contains("c1")).await;
+        let a = links.get("A").unwrap();
+        a.record_failure();
+        a.record_failure();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        tokio::task::yield_now().await;
+        a.record_success(Some(10));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        a.record_failure();
+        a.record_failure();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(fake.start_on("A", "c2"), 0);
+        assert!(fake.active().contains("c1"));
+
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        wait_until(|| fake.start_on("A", "c2") == 1).await;
+        assert!(fake.violations().is_empty(), "{:?}", fake.violations());
+        vpn.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rematch_still_respects_failed_pairs() {
+        let links = test_links(&["A"]);
+        let router = router(&links);
+        let fake = Fake::new();
+        fake.fail_start("c1");
+        let vpn = start_fake(
+            vpn_config(&["A"], &["c1", "c2"], false),
+            &links,
+            &router,
+            &fake,
+        )
+        .await;
+        wait_until(|| fake.active().contains("c2")).await;
+        let starts_c1 = fake.starts_of("c1");
+        let starts_c2 = fake.starts_of("c2");
+        let a = links.get("A").unwrap();
+        let epoch = a.epoch();
+
+        let mut cfg = vpn_config(&["A"], &["c1", "c2"], false);
+        cfg.reorders = 1;
+        vpn.set_config(cfg);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(fake.starts_of("c1"), starts_c1);
+        assert_eq!(fake.starts_of("c2"), starts_c2);
+        assert_eq!(a.epoch(), epoch);
+        assert!(fake.active().contains("c2"));
+        assert!(fake.violations().is_empty(), "{:?}", fake.violations());
+        vpn.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failing_dns_guard_restores_direct() {
+        let links = test_links(&["A", "B"]);
+        let router = router(&links);
+        let fake = Fake::new();
+        let denied = || Err(io::ErrorKind::PermissionDenied.into());
+        let result = start_managed(
+            vpn_config(&["A"], &["c1"], false),
+            &links,
+            &router,
+            denied,
+            |_| fake.clone(),
+        )
+        .await;
+        assert!(result.is_err());
+        for link in links.all() {
+            assert_eq!(link.egress(), Egress::Direct);
+        }
+        assert!(fake.starts().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_a_vpn_restores_direct() {
+        let links = test_links(&["A", "B"]);
+        let router = router(&links);
+        let fake = Fake::new();
+        let vpn = start_fake(vpn_config(&["A"], &["c1"], false), &links, &router, &fake).await;
+        wait_until(|| fake.active().contains("c1")).await;
+        drop(vpn);
+        for link in links.all() {
+            assert_eq!(link.egress(), Egress::Direct);
+            assert_eq!(link.vpn_note(), VpnNote::default());
+        }
+        assert!(!links.dns_needs_tunnel());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_a_vpn_during_a_start_leaves_links_direct() {
+        let links = test_links(&["A"]);
+        let router = router(&links);
+        let fake = Fake::new();
+        let gate = fake.gate_start("c1");
+        let vpn = start_fake(vpn_config(&["A"], &["c1"], false), &links, &router, &fake).await;
+        gate.enter().await;
+        drop(vpn);
+        assert_eq!(links.get("A").unwrap().egress(), Egress::Direct);
+        gate.release();
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(links.get("A").unwrap().egress(), Egress::Direct);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_panicking_manager_stops_running() {
+        let links = test_links(&["A"]);
+        let router = router(&links);
+        let fake = Fake::new();
+        fake.panic_start("c1");
+        let vpn = start_fake(vpn_config(&["A"], &["c1"], false), &links, &router, &fake).await;
+        wait_until(|| !vpn.is_running()).await;
+        assert!(!vpn.is_running());
+        drop(vpn);
+        assert_eq!(links.get("A").unwrap().egress(), Egress::Direct);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_broken_config_blocks_its_network_in_both_modes() {
+        let dir = temp_dir("broken");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("Wi-Fi.conf"),
+            "not a wireguard config SECRET-MARKER",
+        )
+        .unwrap();
+        let configs = pool_configs(&dir).unwrap();
+        assert_eq!(configs.len(), 1);
+
+        for relaxed in [false, true] {
+            let links = test_links(&["Wi-Fi", "Ethernet"]);
+            let router = router(&links);
+            let vpn = VpnConfig {
+                configs: configs.clone(),
+                networks: Vec::new(),
+                relaxed,
+                reorders: 0,
+            };
+            let vpn = start_managed(vpn, &links, &router, || Ok(None), RealTunnels::new)
+                .await
+                .unwrap();
+            let wifi = links.get("Wi-Fi").unwrap();
+            wait_until(|| wifi.vpn_note().error.is_some()).await;
+            let error = wifi.vpn_note().error.unwrap();
+            assert!(!error.contains("not a wireguard config"));
+            assert!(!error.contains("SECRET-MARKER"));
+            assert_eq!(wifi.egress(), Egress::Blocked);
+            if relaxed {
+                let ethernet = links.get("Ethernet").unwrap();
+                wait_until(|| ethernet.egress() == Egress::Direct).await;
+            } else {
+                assert_eq!(links.get("Ethernet").unwrap().egress(), Egress::Blocked);
+            }
+            vpn.stop().await;
+            assert_eq!(wifi.vpn_note(), VpnNote::default());
+            assert_eq!(wifi.egress(), Egress::Direct);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn vpn_mode_needs_a_conf_file() {
         let missing = temp_dir("missing");
         let _ = fs::remove_dir_all(&missing);
-        assert!(configs(&missing).unwrap().is_empty());
+        assert!(pool_configs(&missing).unwrap().is_empty());
 
         let dir = temp_dir("empty");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        assert!(configs(&dir).unwrap().is_empty());
+        assert!(pool_configs(&dir).unwrap().is_empty());
 
         let path = dir.join("Wi-Fi.conf");
         fs::write(&path, "[Interface]\n").unwrap();
-        assert_eq!(configs(&dir).unwrap(), vec![("Wi-Fi".to_owned(), path)]);
+        let found = pool_configs(&dir).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "Wi-Fi");
+        assert_eq!(found[0].path, path);
+        assert!(found[0].modified.is_some());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -418,8 +1816,8 @@ mod tests {
         fs::write(dir.join("b.CONF"), "x").unwrap();
         fs::write(dir.join("a.Conf"), "x").unwrap();
         fs::write(dir.join("notes.txt"), "x").unwrap();
-        let found = configs(&dir).unwrap();
-        let names: Vec<&str> = found.iter().map(|(name, _)| name.as_str()).collect();
+        let found = pool_configs(&dir).unwrap();
+        let names: Vec<&str> = found.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["a", "b"]);
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -429,117 +1827,7 @@ mod tests {
         let path = temp_dir("not-a-folder");
         let _ = fs::remove_dir_all(&path);
         fs::write(&path, "file, not folder").unwrap();
-        assert!(configs(&path).is_err());
+        assert!(pool_configs(&path).is_err());
         fs::remove_file(&path).unwrap();
-    }
-
-    #[tokio::test]
-    async fn broken_config_blocks_every_link_and_stop_restores_direct() {
-        let dir = temp_dir("broken");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("Wi-Fi.conf"), "not a wireguard config").unwrap();
-        let links = test_links(&["Wi-Fi", "Ethernet"]);
-
-        let vpn = start_without_dns(configs(&dir).unwrap(), false, &links).await;
-        for link in links.all() {
-            assert_eq!(link.egress(), Egress::Blocked);
-            assert!(!link.usable());
-        }
-        vpn.stop().await;
-        for link in links.all() {
-            assert_eq!(link.egress(), Egress::Direct);
-            assert!(link.usable());
-        }
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn dropping_a_vpn_restores_direct() {
-        let dir = temp_dir("drop");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("Wi-Fi.conf"), "not a wireguard config").unwrap();
-        let links = test_links(&["Wi-Fi", "Ethernet"]);
-        let vpn = start_without_dns(configs(&dir).unwrap(), false, &links).await;
-        for link in links.all() {
-            assert_eq!(link.egress(), Egress::Blocked);
-        }
-        drop(vpn);
-        for link in links.all() {
-            assert_eq!(link.egress(), Egress::Direct);
-        }
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn unmatched_config_blocks_every_link() {
-        let dir = temp_dir("unmatched");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("Other Network.conf"), "not a wireguard config").unwrap();
-        let links = test_links(&["Wi-Fi"]);
-        let vpn = start_without_dns(configs(&dir).unwrap(), false, &links).await;
-        assert_eq!(links.all()[0].egress(), Egress::Blocked);
-        vpn.stop().await;
-        assert_eq!(links.all()[0].egress(), Egress::Direct);
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn relaxed_leaves_networks_without_a_config_direct() {
-        let dir = temp_dir("relaxed");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("Wi-Fi.conf"), "not a wireguard config").unwrap();
-        let links = test_links(&["Wi-Fi", "Ethernet"]);
-
-        let vpn = start_without_dns(configs(&dir).unwrap(), true, &links).await;
-        assert_eq!(links.get("Wi-Fi").unwrap().egress(), Egress::Blocked);
-        assert_eq!(links.get("Ethernet").unwrap().egress(), Egress::Direct);
-        assert!(links.dns_needs_tunnel());
-        vpn.stop().await;
-
-        let vpn = start_without_dns(configs(&dir).unwrap(), false, &links).await;
-        for link in links.all() {
-            assert_eq!(link.egress(), Egress::Blocked);
-        }
-        vpn.stop().await;
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_failed_config_says_why() {
-        let dir = temp_dir("error");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let text = "not a wireguard config SECRET-MARKER";
-        fs::write(dir.join("Wi-Fi.conf"), text).unwrap();
-        let links = test_links(&["Wi-Fi"]);
-        let wifi = links.get("Wi-Fi").unwrap();
-
-        let vpn = start_without_dns(configs(&dir).unwrap(), false, &links).await;
-        let error = wifi.vpn_error().expect("failed config should say why");
-        assert!(!error.contains(text));
-        assert!(!error.contains("SECRET-MARKER"));
-        vpn.stop().await;
-        assert_eq!(wifi.vpn_error(), None);
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn failing_dns_guard_restores_direct() {
-        let dir = temp_dir("guard");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("Wi-Fi.conf"), "not a wireguard config").unwrap();
-        let links = test_links(&["Wi-Fi", "Ethernet"]);
-        let denied = || Err(std::io::ErrorKind::PermissionDenied.into());
-        let result = start_with(configs(&dir).unwrap(), false, &links, denied).await;
-        assert!(result.is_err());
-        for link in links.all() {
-            assert_eq!(link.egress(), Egress::Direct);
-        }
-        fs::remove_dir_all(&dir).unwrap();
     }
 }

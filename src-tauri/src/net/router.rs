@@ -97,6 +97,11 @@ impl Router {
         *self.policy.write().unwrap() = policy;
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn enabled(&self, link_id: &str) -> bool {
+        self.policy.read().unwrap().link(link_id).enabled
+    }
+
     /// The best link for a flow to `dest`, skipping `exclude`. DNS may only
     /// leave through a tunnel when the policy says so.
     pub fn choose_dest(
@@ -452,6 +457,24 @@ mod tests {
     }
 
     #[test]
+    fn enabled_follows_the_link_policy() {
+        let mut policy = Policy::default();
+        policy.links.insert(
+            "off".into(),
+            LinkPolicy {
+                enabled: false,
+                weight: 5,
+            },
+        );
+        let r = router(
+            vec![link("off", true, false), link("on", true, false)],
+            policy,
+        );
+        assert!(!r.enabled("off"));
+        assert!(r.enabled("on"));
+    }
+
+    #[test]
     fn blocked_link_is_never_chosen() {
         let blocked = link("blocked", true, true);
         blocked.set_egress(Egress::Blocked);
@@ -494,7 +517,6 @@ mod tests {
     fn dns_policy(dns_needs_tunnel: bool) -> EgressPolicy {
         EgressPolicy {
             default: Egress::Direct,
-            tunnelled: Vec::new(),
             dns_needs_tunnel,
         }
     }

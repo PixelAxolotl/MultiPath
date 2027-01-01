@@ -34,6 +34,8 @@ use tun::AbstractDevice;
 pub use flows::{Flow, Flows};
 #[cfg(target_os = "macos")]
 pub use privileged::{run_helper, HELPER_ARG};
+#[cfg(windows)]
+pub use vpn::{pool_configs, PoolConfig, VpnConfig};
 
 use crate::net::links::Links;
 use crate::net::router::{Proto, Router};
@@ -77,17 +79,10 @@ const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Larger than the stack's 16 KB default, which caps a flow's throughput.
 const TCP_WINDOW: usize = 256 * 1024;
 
-#[cfg(windows)]
-pub struct VpnConfig {
-    pub dir: PathBuf,
-    pub relaxed: bool,
-}
-
 pub struct EngineConfig {
     /// DNS servers set on the adapter, so lookups go through MultiPath too.
     pub dns: Vec<IpAddr>,
-    /// Per-network WireGuard configs; VPN mode is on when the folder holds
-    /// at least one.
+    /// VPN configs and order; VPN mode is on when configs are non-empty.
     #[cfg(windows)]
     pub vpn: Option<VpnConfig>,
 }
@@ -116,10 +111,10 @@ impl Engine {
         links: Arc<Links>,
         router: Arc<Router>,
     ) -> io::Result<Engine> {
-        // Fail closed before any adapter exists: links with a config stay
-        // blocked until their own tunnel is up.
+        // Fail closed before any adapter exists: links stay blocked until
+        // the manager gives them a path.
         #[cfg(windows)]
-        let vpn = start_vpn(config.vpn, &links).await?;
+        let vpn = start_vpn(config.vpn, &links, &router).await?;
         #[cfg(not(target_os = "macos"))]
         let (device, routes) = open_adapter(config.dns).await?;
         #[cfg(target_os = "macos")]
@@ -174,9 +169,23 @@ impl Engine {
         })
     }
 
-    /// False once the packet stack has stopped by itself.
+    /// False once the packet stack or the VPN manager has stopped by itself.
     pub fn is_running(&self) -> bool {
-        self.tasks.iter().all(|t| !t.is_finished())
+        let stack_running = self.tasks.iter().all(|t| !t.is_finished());
+        #[cfg(windows)]
+        let vpn_running = self.vpn.as_ref().is_none_or(vpn::Vpn::is_running);
+        #[cfg(not(windows))]
+        let vpn_running = true;
+        stack_running && vpn_running
+    }
+
+    /// Applied by the app when the VPN list changes while running.
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    pub fn set_vpn(&self, config: VpnConfig) {
+        if let Some(vpn) = &self.vpn {
+            vpn.set_config(config);
+        }
     }
 
     /// Stops capturing and removes the adapter.
@@ -203,18 +212,21 @@ impl Engine {
     }
 }
 
-/// VPN mode is on when the folder holds any config files.
+/// VPN mode is on when there is at least one config in the list.
 #[cfg(windows)]
-async fn start_vpn(config: Option<VpnConfig>, links: &Arc<Links>) -> io::Result<Option<vpn::Vpn>> {
+async fn start_vpn(
+    config: Option<VpnConfig>,
+    links: &Arc<Links>,
+    router: &Arc<Router>,
+) -> io::Result<Option<vpn::Vpn>> {
     let Some(config) = config else {
         return Ok(None);
     };
-    let configs = vpn::configs(&config.dir)?;
-    if configs.is_empty() {
+    if config.configs.is_empty() {
         return Ok(None);
     }
-    log::info!("VPN mode on: {} config(s)", configs.len());
-    Ok(Some(vpn::start(configs, config.relaxed, links).await?))
+    log::info!("VPN mode on: {} config(s)", config.configs.len());
+    Ok(Some(vpn::start(config, links, router).await?))
 }
 
 /// Creates the adapter, points its DNS at `dns` and adds the capture routes.

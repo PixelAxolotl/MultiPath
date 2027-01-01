@@ -58,26 +58,18 @@ pub enum Egress {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EgressPolicy {
-    /// What a link without a config does.
+    /// What every link without a managed path does.
     pub default: Egress,
-    /// Adapter names that need a tunnel: Blocked until they get one.
-    pub tunnelled: Vec<String>,
     /// DNS may only leave through a tunnel.
     pub dns_needs_tunnel: bool,
 }
 
-impl EgressPolicy {
-    fn egress_for(&self, name: &str) -> Egress {
-        if self
-            .tunnelled
-            .iter()
-            .any(|other| other.eq_ignore_ascii_case(name))
-        {
-            Egress::Blocked
-        } else {
-            self.default
-        }
-    }
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VpnNote {
+    /// The config this network holds.
+    pub config: Option<String>,
+    /// Why the last start failed, cleared on the next start or config change.
+    pub error: Option<String>,
 }
 
 #[derive(Debug)]
@@ -149,7 +141,7 @@ pub struct Link {
     pub id: String,
     pub info: RwLock<LinkInfo>,
     path: RwLock<Path>,
-    vpn_error: Mutex<Option<String>>,
+    vpn_note: Mutex<VpnNote>,
     pub stats: LinkStats,
     pub health: Mutex<Health>,
     pub rates: Mutex<Rates>,
@@ -165,7 +157,7 @@ impl Link {
                 egress: Egress::Direct,
                 epoch: 0,
             }),
-            vpn_error: Mutex::new(None),
+            vpn_note: Mutex::new(VpnNote::default()),
             stats: LinkStats::default(),
             health: Mutex::new(Health::unknown()),
             rates: Mutex::new(Rates {
@@ -276,14 +268,13 @@ impl Link {
         Some(next)
     }
 
-    /// Why this link's tunnel isn't up, for the popup.
-    pub fn set_vpn_error(&self, error: Option<String>) {
-        *self.vpn_error.lock().unwrap() = error;
+    pub fn vpn_note(&self) -> VpnNote {
+        self.vpn_note.lock().unwrap().clone()
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn vpn_error(&self) -> Option<String> {
-        self.vpn_error.lock().unwrap().clone()
+    pub fn set_vpn_note(&self, note: VpnNote) {
+        *self.vpn_note.lock().unwrap() = note;
     }
 
     /// What flows and probes bind to and leave through; `info()` stays the
@@ -480,38 +471,57 @@ struct LinkList {
 
 impl LinkList {
     /// Reconciles the stored links with freshly discovered adapters. New
-    /// links take the default egress; existing ones keep theirs.
+    /// links take the policy default. In VPN mode a change of presence,
+    /// IPv4 address or interface index resets the path to the policy default.
     fn update(&mut self, found: Vec<(String, LinkInfo)>) -> bool {
         let mut changed = false;
+        let vpn_mode = self.policy.default == Egress::Blocked;
 
         for link in &self.links {
-            let mut info = link.info.write().unwrap();
-            match found.iter().find(|(id, _)| *id == link.id) {
-                Some((_, fresh)) => {
-                    let addr_changed = info.ipv4 != fresh.ipv4
-                        || info.ipv6 != fresh.ipv6
-                        || info.present != fresh.present;
-                    if addr_changed {
-                        // A new address deserves a fresh health verdict.
-                        *link.health.lock().unwrap() = Health::unknown();
-                        changed = true;
+            let mut reset_path = false;
+            let mut reset_health = false;
+            {
+                let mut info = link.info.write().unwrap();
+                match found.iter().find(|(id, _)| *id == link.id) {
+                    Some((_, fresh)) => {
+                        let presence = info.present != fresh.present;
+                        let ipv4 = info.ipv4 != fresh.ipv4;
+                        let ipv6 = info.ipv6 != fresh.ipv6;
+                        let if_index = info.if_index != fresh.if_index;
+                        if presence || ipv4 || ipv6 {
+                            // A new address deserves a fresh health verdict.
+                            reset_health = true;
+                            changed = true;
+                        }
+                        if vpn_mode && (presence || ipv4 || if_index) {
+                            reset_path = true;
+                        }
+                        *info = fresh.clone();
                     }
-                    *info = fresh.clone();
-                }
-                None => {
-                    if info.present {
-                        info.present = false;
-                        changed = true;
+                    None => {
+                        if info.present {
+                            info.present = false;
+                            changed = true;
+                            if vpn_mode {
+                                reset_path = true;
+                            }
+                        }
                     }
                 }
+            }
+            if reset_health {
+                *link.health.lock().unwrap() = Health::unknown();
+            }
+            if reset_path {
+                link.set_policy_egress(self.policy.default);
+                changed = true;
             }
         }
 
         for (id, info) in found {
             if !self.links.iter().any(|l| l.id == id) {
                 let link = Link::new(id, info);
-                let egress = self.policy.egress_for(&link.info().name);
-                link.set_egress(egress);
+                link.set_egress(self.policy.default);
                 self.links.push(Arc::new(link));
                 changed = true;
             }
@@ -559,9 +569,8 @@ impl Links {
     pub fn set_egress_policy(&self, policy: EgressPolicy) {
         let mut list = self.list.write().unwrap();
         for link in &list.links {
-            let egress = policy.egress_for(&link.info().name);
-            link.set_policy_egress(egress);
-            link.set_vpn_error(None);
+            link.set_policy_egress(policy.default);
+            link.set_vpn_note(VpnNote::default());
         }
         list.policy = policy;
     }
@@ -610,6 +619,12 @@ impl Links {
                 .peak_rx
                 .store(decayed.max(r.rx_rate), Ordering::Relaxed);
         }
+    }
+
+    #[cfg(test)]
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn refresh_with(&self, found: Vec<(String, LinkInfo)>) -> bool {
+        self.list.write().unwrap().update(found)
     }
 
     #[cfg(test)]
@@ -803,40 +818,98 @@ mod tests {
         assert_eq!(existing.health.lock().unwrap().state, HealthState::Unknown);
     }
 
-    fn named_info(name: &str) -> LinkInfo {
-        LinkInfo {
-            name: name.into(),
-            ..test_info()
-        }
-    }
-
     #[test]
-    fn a_tunnelled_network_added_later_is_blocked() {
-        let links = Links::default();
-        links.set_egress_policy(EgressPolicy {
-            default: Egress::Direct,
-            tunnelled: vec!["wi-fi".into()],
-            dns_needs_tunnel: false,
-        });
-        links.list.write().unwrap().update(vec![
-            ("wifi".into(), named_info("Wi-Fi")),
-            ("eth".into(), named_info("Ethernet")),
-        ]);
-        assert_eq!(links.get("wifi").unwrap().egress(), Egress::Blocked);
-        assert_eq!(links.get("eth").unwrap().egress(), Egress::Direct);
-    }
-
-    #[test]
-    fn a_new_policy_clears_vpn_errors() {
+    fn a_new_policy_clears_vpn_notes() {
         let existing = Arc::new(Link::new("wifi".into(), test_info()));
-        existing.set_vpn_error(Some("tunnel failed".into()));
+        existing.set_vpn_note(VpnNote {
+            config: Some("home".into()),
+            error: Some("tunnel failed".into()),
+        });
         let links = Links::from_list(vec![existing.clone()]);
         links.set_egress_policy(EgressPolicy {
             default: Egress::Direct,
-            tunnelled: vec!["wi-fi".into()],
             dns_needs_tunnel: true,
         });
-        assert_eq!(existing.vpn_error(), None);
+        assert_eq!(existing.vpn_note(), VpnNote::default());
+    }
+
+    #[test]
+    fn vpn_update_resets_a_blocked_link_when_its_path_inputs_change() {
+        let existing = Arc::new(Link::new("wifi".into(), test_info()));
+        let links = Links::from_list(vec![existing.clone()]);
+        links.set_egress_policy(EgressPolicy {
+            default: Egress::Blocked,
+            dns_needs_tunnel: true,
+        });
+        existing.record_success(Some(10));
+        let epoch = existing.epoch();
+        let mut fresh = test_info();
+        fresh.ipv4 = Some(Ipv4Addr::new(192, 168, 1, 9));
+        links
+            .list
+            .write()
+            .unwrap()
+            .update(vec![("wifi".into(), fresh)]);
+        assert!(existing.epoch() > epoch);
+        assert_eq!(existing.egress(), Egress::Blocked);
+        assert_eq!(existing.health.lock().unwrap().state, HealthState::Unknown);
+
+        let epoch = existing.epoch();
+        let mut fresh = test_info();
+        fresh.if_index = 9;
+        links
+            .list
+            .write()
+            .unwrap()
+            .update(vec![("wifi".into(), fresh)]);
+        assert!(existing.epoch() > epoch);
+
+        let epoch = existing.epoch();
+        links.list.write().unwrap().update(vec![]);
+        assert!(!existing.info().present);
+        assert!(existing.epoch() > epoch);
+    }
+
+    #[test]
+    fn without_vpn_mode_an_address_change_keeps_the_path() {
+        let existing = Arc::new(Link::new("wifi".into(), test_info()));
+        let links = Links::from_list(vec![existing.clone()]);
+        existing.set_egress(tunnel());
+        existing.record_success(Some(10));
+        let epoch = existing.epoch();
+        let mut fresh = test_info();
+        fresh.ipv4 = Some(Ipv4Addr::new(192, 168, 1, 9));
+        links
+            .list
+            .write()
+            .unwrap()
+            .update(vec![("wifi".into(), fresh)]);
+        assert_eq!(existing.egress(), tunnel());
+        assert_eq!(existing.epoch(), epoch);
+        assert_eq!(existing.health.lock().unwrap().state, HealthState::Unknown);
+    }
+
+    #[test]
+    fn an_ipv6_only_change_resets_health_but_keeps_the_path() {
+        let existing = Arc::new(Link::new("wifi".into(), test_info()));
+        let links = Links::from_list(vec![existing.clone()]);
+        links.set_egress_policy(EgressPolicy {
+            default: Egress::Blocked,
+            dns_needs_tunnel: true,
+        });
+        existing.set_egress(tunnel());
+        existing.record_success(Some(10));
+        let epoch = existing.epoch();
+        let mut fresh = test_info();
+        fresh.ipv6 = None;
+        links
+            .list
+            .write()
+            .unwrap()
+            .update(vec![("wifi".into(), fresh)]);
+        assert_eq!(existing.egress(), tunnel());
+        assert_eq!(existing.epoch(), epoch);
+        assert_eq!(existing.health.lock().unwrap().state, HealthState::Unknown);
     }
 
     #[test]
