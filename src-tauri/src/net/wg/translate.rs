@@ -151,7 +151,14 @@ impl Translator {
                 if old > limit {
                     write_u16(payload, i + 2, limit);
                     let checksum = read_u16(payload, 16);
-                    write_u16(payload, 16, update_checksum_word(checksum, old, limit));
+                    // At an odd position the value straddles two checksum words,
+                    // which swaps its bytes in the sum.
+                    let (old, new) = if i % 2 == 0 {
+                        (old, limit)
+                    } else {
+                        (old.swap_bytes(), limit.swap_bytes())
+                    };
+                    write_u16(payload, 16, update_checksum_word(checksum, old, new));
                 }
             }
             i += len;
@@ -957,6 +964,19 @@ mod tests {
             &out[0][header_len(&out[0]) + 20..header_len(&out[0]) + 24],
             &[2, 4, 0x05, 0xb4]
         );
+        assert_checksums_valid(&out[0]);
+
+        // Padding first puts the value across two checksum words.
+        let padded = tcp_packet(
+            INTERNAL,
+            REMOTE,
+            26,
+            0x02,
+            &[1, 2, 4, 0x05, 0xb4, 1, 1, 1],
+            &[],
+        );
+        let out = translator.outgoing(padded);
+        assert_eq!(&out[0][41..45], &[2, 4, 0x04, 0xd8]);
         assert_checksums_valid(&out[0]);
 
         let malformed = tcp_packet(INTERNAL, REMOTE, 25, 0x02, &[2, 1, 0, 0], &[]);
