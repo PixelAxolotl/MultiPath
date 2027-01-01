@@ -4,6 +4,8 @@
 //! The engine owns the adapter, the capture routes and the relays. Keeping
 //! the link list fresh and probing health is the caller's job.
 
+#[cfg(windows)]
+mod assign;
 mod flows;
 mod gate;
 mod icmp;
