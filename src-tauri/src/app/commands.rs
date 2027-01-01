@@ -242,7 +242,7 @@ async fn add_vpn_configs_impl(app: &AppHandle) -> Result<Status, String> {
     let state = app.state::<AppState>();
     let dir = state.vpn_dir().to_path_buf();
     if state.vpn_picking.swap(true, Ordering::AcqRel) {
-        return Err("A VPN config picker is already open".into());
+        return Err("A file picker is already open".into());
     }
     let picked = pick_configs(app).await;
     state.vpn_picking.store(false, Ordering::Release);
@@ -528,7 +528,7 @@ async fn pick_exe(app: &AppHandle) -> Result<Option<std::path::PathBuf>, String>
 async fn pick_bypass_app_impl(app: &AppHandle) -> Result<Status, String> {
     let state = app.state::<AppState>();
     if state.vpn_picking.swap(true, Ordering::AcqRel) {
-        return Err("A VPN config picker is already open".into());
+        return Err("A file picker is already open".into());
     }
     let picked = pick_exe(app).await;
     state.vpn_picking.store(false, Ordering::Release);
