@@ -20,10 +20,19 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Byte counts of each flow when the connections list was last read, to
 /// turn them into rates.
+#[derive(Clone, Copy)]
+pub struct FlowCount {
+    pub rx: u64,
+    pub tx: u64,
+    /// Smoothed speeds in bytes/s, as last shown.
+    pub rx_rate: u64,
+    pub tx_rate: u64,
+}
+
 #[derive(Default)]
 pub struct FlowCounts {
     pub at: Option<Instant>,
-    pub bytes: HashMap<u64, (u64, u64)>,
+    pub flows: HashMap<u64, FlowCount>,
 }
 
 pub struct AppState {

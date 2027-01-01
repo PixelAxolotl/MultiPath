@@ -1,7 +1,8 @@
 import { ArrowUp } from "lucide-react";
 import type { LinkStatus } from "../api/types";
-import { formatRate, ringSegments, scaleRate } from "../lib/format";
+import { ringSegments, scaleRate } from "../lib/format";
 import { useSmoothed } from "../lib/useSmoothed";
+import { Rate } from "./Rate";
 
 const SIZE = 120;
 const STROKE = 10.8;
@@ -41,6 +42,7 @@ export function ShareRing({ links, colors, rxRate, txRate }: Props) {
           {links.map((link, i) => (
             <circle
               key={link.id}
+              className="ring-segment"
               cx={SIZE / 2}
               cy={SIZE / 2}
               r={RADIUS}
@@ -66,14 +68,16 @@ export function ShareRing({ links, colors, rxRate, txRate }: Props) {
               {link.name}
             </span>
             <span className="legend-value">
-              <span className="legend-rate">{formatRate(link.rxRate)}</span>
+              <span className="legend-rate"><Rate value={link.rxRate} /></span>
               <span className="muted">{link.share}%</span>
             </span>
           </div>
         ))}
         <span className="upload muted">
           <ArrowUp size={12} />
-          {formatRate(txRate)} upload
+          <span>
+            <Rate value={txRate} /> upload
+          </span>
         </span>
       </div>
     </div>
