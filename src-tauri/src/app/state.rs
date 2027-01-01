@@ -637,7 +637,6 @@ mod tests {
         let slot = Arc::new(tokio::sync::Mutex::new(None::<Arc<FakeAdapter>>));
         let entered = Arc::new(tokio::sync::Notify::new());
         let gate = Arc::new(tokio::sync::Notify::new());
-        let gate_released = AtomicBool::new(false);
         let warm = {
             let slot = slot.clone();
             let (entered, gate) = (entered.clone(), gate.clone());
@@ -662,10 +661,7 @@ mod tests {
             )
         };
         releasing.await.unwrap();
-        assert!(
-            !gate_released.load(Ordering::SeqCst),
-            "quit waited for the warm-up"
-        );
+        assert!(!warm.is_finished(), "quit waited for the warm-up");
 
         gate.notify_one();
         let _ = warm.await.unwrap();
