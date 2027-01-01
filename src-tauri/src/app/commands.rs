@@ -150,25 +150,48 @@ pub async fn set_option(app: AppHandle, change: OptionChange) -> Result<Status, 
     let after = state.settings();
     // The adapter's DNS servers and the VPN mode are read when the engine starts.
     if before.dns != after.dns {
-        state.restart().await?;
+        if let Err(err) = state.restart().await {
+            ticker::publish(&app);
+            return Err(err);
+        }
     } else if before.vpn_mode != after.vpn_mode {
-        state.restart_if(|links| links.dns_needs_tunnel()).await?;
+        apply_vpn(&app, &state).await?;
     }
     Ok(current(&app))
 }
 
-/// Restarts a running engine after its VPN configs changed.
-#[cfg(windows)]
-async fn restart_for_vpn(app: &AppHandle, state: &AppState) -> Result<(), String> {
-    if let Err(err) = state.restart().await {
-        ticker::publish(app);
-        return Err(err);
+async fn apply_vpn(app: &AppHandle, state: &AppState) -> Result<(), String> {
+    match state.apply_vpn().await {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            ticker::publish(app);
+            Err(err)
+        }
     }
-    Ok(())
 }
 
 #[cfg(windows)]
-async fn pick_config(app: &AppHandle) -> Result<Option<std::path::PathBuf>, String> {
+fn failed_text(failed: &[(String, String)]) -> String {
+    let mut lines: Vec<String> = failed
+        .iter()
+        .take(3)
+        .map(|(file, reason)| format!("{file}: {reason}"))
+        .collect();
+    if failed.len() > 3 {
+        lines.push(format!("and {} more", failed.len() - 3));
+    }
+    lines.join("\n")
+}
+
+#[cfg(windows)]
+fn picked_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+#[cfg(windows)]
+async fn pick_configs(app: &AppHandle) -> Result<Option<Vec<std::path::PathBuf>>, String> {
     use tauri_plugin_dialog::DialogExt;
 
     let app = app.clone();
@@ -176,16 +199,22 @@ async fn pick_config(app: &AppHandle) -> Result<Option<std::path::PathBuf>, Stri
         let mut dialog = app
             .dialog()
             .file()
-            .add_filter("WireGuard config", &["conf"]);
+            .add_filter("WireGuard configs", &["conf"]);
         if let Some(window) = app.get_webview_window(super::popup::LABEL) {
             dialog = dialog.set_parent(&window);
         }
-        match dialog.blocking_pick_file() {
+        match dialog.blocking_pick_files() {
             None => Ok(None),
-            Some(file) => file
-                .into_path()
-                .map(Some)
-                .map_err(|err| format!("Couldn't use the picked file: {err}")),
+            Some(files) => {
+                let mut paths = Vec::with_capacity(files.len());
+                for file in files {
+                    paths.push(
+                        file.into_path()
+                            .map_err(|err| format!("Couldn't use a picked file: {err}"))?,
+                    );
+                }
+                Ok(Some(paths))
+            }
         }
     })
     .await
@@ -193,73 +222,197 @@ async fn pick_config(app: &AppHandle) -> Result<Option<std::path::PathBuf>, Stri
 }
 
 #[cfg(windows)]
-async fn attach_vpn_impl(app: &AppHandle, id: String) -> Result<Status, String> {
+async fn add_vpn_configs_impl(app: &AppHandle) -> Result<Status, String> {
     let state = app.state::<AppState>();
-    let Some(link) = state.links.get(&id) else {
-        return Err(format!("no network {id}"));
-    };
-    let adapter = link.info().name;
     let dir = state.vpn_dir().to_path_buf();
     if state.vpn_picking.swap(true, Ordering::AcqRel) {
         return Err("A VPN config picker is already open".into());
     }
-    let picked = pick_config(app).await;
+    let picked = pick_configs(app).await;
     state.vpn_picking.store(false, Ordering::Release);
-    let Some(source) = picked? else {
+    let Some(mut paths) = picked? else {
         return Ok(current(app));
     };
-    let original = source
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| format!("{adapter}.conf"));
-    super::vpn::attach(&dir, &adapter, &source)?;
-    state.update_settings(|s| {
-        s.links.entry(id.clone()).or_default().vpn_file = Some(original);
+    paths.sort_by(|a, b| {
+        let an = picked_name(a).to_lowercase();
+        let bn = picked_name(b).to_lowercase();
+        an.cmp(&bn)
+            .then_with(|| picked_name(a).cmp(&picked_name(b)))
+            .then_with(|| a.cmp(b))
     });
-    restart_for_vpn(app, &state).await?;
+    let import_dir = dir.clone();
+    let (added, failed, folder) = tauri::async_runtime::spawn_blocking(move || {
+        let mut added = Vec::new();
+        let mut failed: Vec<(String, String)> = Vec::new();
+        for path in paths {
+            let file = picked_name(&path);
+            match super::vpn::import(&import_dir, &path) {
+                Ok(name) => added.push(name),
+                Err(reason) => failed.push((file, reason)),
+            }
+        }
+        let folder = crate::engine::pool_configs(&import_dir)
+            .ok()
+            .map(|configs| {
+                configs
+                    .into_iter()
+                    .map(|config| config.name)
+                    .collect::<Vec<_>>()
+            });
+        (added, failed, folder)
+    })
+    .await
+    .map_err(|err| format!("Couldn't add VPN configs: {err}"))?;
+
+    if added.is_empty() {
+        if failed.is_empty() {
+            return Ok(current(app));
+        }
+        return Err(failed_text(&failed));
+    }
+    let added_for_settings = added.clone();
+    state.update_settings(|s| {
+        let mut order = match &folder {
+            Some(folder) => crate::engine::ordered(&s.vpn_configs, folder),
+            None => s.vpn_configs.clone(),
+        };
+        order.retain(|name| !added_for_settings.contains(name));
+        order.extend(added_for_settings.iter().cloned());
+        s.vpn_configs = order;
+    });
+    let applied = apply_vpn(app, &state).await;
+    let status = current(app);
+    if let Err(err) = applied {
+        return Err(if failed.is_empty() {
+            err
+        } else {
+            format!("{err}\n{}", failed_text(&failed))
+        });
+    }
+    if failed.is_empty() {
+        Ok(status)
+    } else {
+        Err(failed_text(&failed))
+    }
+}
+
+#[cfg(windows)]
+async fn remove_vpn_config_impl(app: &AppHandle, name: String) -> Result<Status, String> {
+    let state = app.state::<AppState>();
+    let dir = state.vpn_dir().to_path_buf();
+    let target = name.clone();
+    tauri::async_runtime::spawn_blocking(move || super::vpn::remove(&dir, &target))
+        .await
+        .map_err(|err| err.to_string())??;
+    state.update_settings(|s| s.vpn_configs.retain(|saved| saved != &name));
+    apply_vpn(app, &state).await?;
     Ok(current(app))
 }
 
 #[cfg(windows)]
-async fn detach_vpn_impl(app: &AppHandle, id: String) -> Result<Status, String> {
+async fn order_vpn_configs_impl(app: &AppHandle, names: Vec<String>) -> Result<Status, String> {
     let state = app.state::<AppState>();
-    let Some(link) = state.links.get(&id) else {
-        return Err(format!("no network {id}"));
-    };
-    let adapter = link.info().name;
     let dir = state.vpn_dir().to_path_buf();
-    super::vpn::detach(&dir, &adapter).map_err(|err| err.to_string())?;
-    state.update_settings(|s| {
-        if let Some(prefs) = s.links.get_mut(&id) {
-            prefs.vpn_file = None;
+    let folder = tauri::async_runtime::spawn_blocking(move || crate::engine::pool_configs(&dir))
+        .await
+        .map_err(|err| err.to_string())?
+        .map_err(|err| format!("Couldn't read VPN configs: {err}"))?
+        .into_iter()
+        .map(|config| config.name)
+        .collect::<Vec<_>>();
+    let requested = names;
+    let changed = state.update_settings_if(|s| {
+        let existing = crate::engine::ordered(&s.vpn_configs, &folder);
+        let next = crate::engine::ordered(&requested, &existing);
+        if next == existing {
+            return false;
         }
+        s.vpn_configs = next;
+        true
     });
-    restart_for_vpn(app, &state).await?;
+    if !changed {
+        return Ok(current(app));
+    }
+    state.note_vpn_reorder();
+    apply_vpn(app, &state).await?;
+    Ok(current(app))
+}
+
+#[cfg(windows)]
+async fn order_vpn_networks_impl(app: &AppHandle, ids: Vec<String>) -> Result<Status, String> {
+    let state = app.state::<AppState>();
+    let all_ids: Vec<String> = state
+        .links
+        .all()
+        .iter()
+        .map(|link| link.id.clone())
+        .collect();
+    let requested = ids;
+    let changed = state.update_settings_if(|s| {
+        let existing = crate::engine::ordered(&s.vpn_networks, &all_ids);
+        let next = crate::engine::ordered(&requested, &existing);
+        if next == existing {
+            return false;
+        }
+        s.vpn_networks = next;
+        true
+    });
+    if !changed {
+        return Ok(current(app));
+    }
+    state.note_vpn_reorder();
+    apply_vpn(app, &state).await?;
     Ok(current(app))
 }
 
 #[tauri::command]
-pub async fn attach_vpn(app: AppHandle, id: String) -> Result<Status, String> {
+pub async fn add_vpn_configs(app: AppHandle) -> Result<Status, String> {
     #[cfg(windows)]
     {
-        attach_vpn_impl(&app, id).await
+        add_vpn_configs_impl(&app).await
     }
     #[cfg(not(windows))]
     {
-        let _ = (app, id);
+        let _ = app;
         Err("VPN configs work only on Windows".into())
     }
 }
 
 #[tauri::command]
-pub async fn detach_vpn(app: AppHandle, id: String) -> Result<Status, String> {
+pub async fn remove_vpn_config(app: AppHandle, name: String) -> Result<Status, String> {
     #[cfg(windows)]
     {
-        detach_vpn_impl(&app, id).await
+        remove_vpn_config_impl(&app, name).await
     }
     #[cfg(not(windows))]
     {
-        let _ = (app, id);
+        let _ = (app, name);
+        Err("VPN configs work only on Windows".into())
+    }
+}
+
+#[tauri::command]
+pub async fn order_vpn_configs(app: AppHandle, names: Vec<String>) -> Result<Status, String> {
+    #[cfg(windows)]
+    {
+        order_vpn_configs_impl(&app, names).await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, names);
+        Err("VPN configs work only on Windows".into())
+    }
+}
+
+#[tauri::command]
+pub async fn order_vpn_networks(app: AppHandle, ids: Vec<String>) -> Result<Status, String> {
+    #[cfg(windows)]
+    {
+        order_vpn_networks_impl(&app, ids).await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, ids);
         Err("VPN configs work only on Windows".into())
     }
 }
@@ -305,5 +458,18 @@ mod tests {
         assert_eq!(change.hide_unavailable, Some(true));
         let change: OptionChange = serde_json::from_str(r#"{"vpnMode":"relaxed"}"#).unwrap();
         assert_eq!(change.vpn_mode, Some(VpnMode::Relaxed));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_files_fit_the_popup() {
+        let failed: Vec<(String, String)> = (0..4)
+            .map(|i| (format!("f{i}.conf"), "bad".to_owned()))
+            .collect();
+        assert_eq!(
+            failed_text(&failed),
+            "f0.conf: bad\nf1.conf: bad\nf2.conf: bad\nand 1 more"
+        );
+        assert_eq!(failed_text(&failed[..2]), "f0.conf: bad\nf1.conf: bad");
     }
 }

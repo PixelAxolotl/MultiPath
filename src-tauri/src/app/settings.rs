@@ -13,8 +13,6 @@ pub struct LinkPrefs {
     /// Relative share of new connections, 1 to 10.
     pub weight: u32,
     pub label: Option<String>,
-    /// Original name of the attached VPN config, for display only.
-    pub vpn_file: Option<String>,
 }
 
 impl Default for LinkPrefs {
@@ -23,7 +21,6 @@ impl Default for LinkPrefs {
             enabled: true,
             weight: 5,
             label: None,
-            vpn_file: None,
         }
     }
 }
@@ -61,6 +58,10 @@ pub struct Settings {
     /// What networks without a VPN config do while VPN mode is on.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub vpn_mode: VpnMode,
+    /// Ordered VPN config names; unlisted configs come after these.
+    pub vpn_configs: Vec<String>,
+    /// Ordered network link ids; unlisted networks come after these.
+    pub vpn_networks: Vec<String>,
 }
 
 impl Default for Settings {
@@ -76,6 +77,8 @@ impl Default for Settings {
             check_updates: false,
             hide_unavailable: false,
             vpn_mode: VpnMode::default(),
+            vpn_configs: Vec::new(),
+            vpn_networks: Vec::new(),
         }
     }
 }
@@ -149,9 +152,24 @@ mod tests {
     }
 
     #[test]
-    fn old_link_prefs_have_no_vpn_file() {
-        let prefs: LinkPrefs = serde_json::from_str(r#"{"enabled":true,"weight":5}"#).unwrap();
-        assert_eq!(prefs.vpn_file, None);
+    fn old_settings_with_a_vpn_file_still_load() {
+        let settings: Settings = serde_json::from_str(
+            r#"{"on":false,"links":{"wifi":{"enabled":true,"weight":5,"vpnFile":"home.conf"}}}"#,
+        )
+        .unwrap();
+        assert!(settings.link("wifi").enabled);
+        assert!(!serde_json::to_string(&settings)
+            .unwrap()
+            .contains("vpnFile"));
+    }
+
+    #[test]
+    fn vpn_lists_default_to_empty() {
+        let old: Settings = serde_json::from_str(r#"{"on":false}"#).unwrap();
+        assert!(old.vpn_configs.is_empty());
+        assert!(old.vpn_networks.is_empty());
+        let default = Settings::default();
+        assert!(default.vpn_configs.is_empty() && default.vpn_networks.is_empty());
     }
 
     #[test]

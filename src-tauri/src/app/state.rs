@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+#[cfg(windows)]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -14,7 +16,7 @@ use super::settings::Settings;
 use super::settings::VpnMode;
 use super::usage::Usage;
 #[cfg(windows)]
-use crate::engine::{pool_configs, PoolConfig, VpnConfig};
+use crate::engine::{ordered, pool_configs, PoolConfig, VpnConfig};
 use crate::engine::{Engine, EngineConfig, Flows};
 use crate::net::links::Links;
 use crate::net::router::Router;
@@ -39,6 +41,8 @@ pub struct AppState {
     vpn_dir: PathBuf,
     #[cfg(windows)]
     pub vpn_picking: AtomicBool,
+    #[cfg(windows)]
+    vpn_reorders: AtomicU64,
     pub usage: Mutex<Usage>,
     usage_path: PathBuf,
     engine: tokio::sync::Mutex<Option<Engine>>,
@@ -75,6 +79,8 @@ impl AppState {
             vpn_dir,
             #[cfg(windows)]
             vpn_picking: AtomicBool::new(false),
+            #[cfg(windows)]
+            vpn_reorders: AtomicU64::new(0),
             usage: Mutex::new(Usage::load(&usage_path)),
             usage_path,
             engine: tokio::sync::Mutex::new(None),
@@ -108,6 +114,18 @@ impl AppState {
         self.router.set_policy(settings.policy());
     }
 
+    /// Changes the settings only if `change` says something changed.
+    #[cfg(windows)]
+    pub fn update_settings_if(&self, change: impl FnOnce(&mut Settings) -> bool) -> bool {
+        let mut settings = self.settings.lock().unwrap();
+        if !change(&mut settings) {
+            return false;
+        }
+        settings.save(&self.settings_path);
+        self.router.set_policy(settings.policy());
+        true
+    }
+
     pub fn save_usage(&self) {
         self.usage.lock().unwrap().save(&self.usage_path);
     }
@@ -115,6 +133,83 @@ impl AppState {
     #[cfg(windows)]
     pub fn vpn_dir(&self) -> &std::path::Path {
         &self.vpn_dir
+    }
+
+    #[cfg(windows)]
+    pub fn note_vpn_reorder(&self) {
+        self.vpn_reorders.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(windows)]
+    async fn read_vpn_configs(&self) -> Result<Vec<PoolConfig>, String> {
+        let dir = self.vpn_dir.clone();
+        tokio::task::spawn_blocking(move || pool_configs(&dir))
+            .await
+            .map_err(|err| err.to_string())?
+            .map_err(|err| err.to_string())
+    }
+
+    #[cfg(windows)]
+    fn make_vpn_config(&self, settings: &Settings, configs: Vec<PoolConfig>) -> VpnConfig {
+        let folder_names: Vec<String> = configs.iter().map(|config| config.name.clone()).collect();
+        let order = ordered(&settings.vpn_configs, &folder_names);
+        let mut by_name: HashMap<String, PoolConfig> = configs
+            .into_iter()
+            .map(|config| (config.name.clone(), config))
+            .collect();
+        let ordered_configs = order
+            .into_iter()
+            .filter_map(|name| by_name.remove(&name))
+            .collect();
+        let all_ids: Vec<String> = self
+            .links
+            .all()
+            .iter()
+            .map(|link| link.id.clone())
+            .collect();
+        VpnConfig {
+            configs: ordered_configs,
+            networks: ordered(&settings.vpn_networks, &all_ids),
+            relaxed: settings.vpn_mode == VpnMode::Relaxed,
+            reorders: self.vpn_reorders.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Applies VPN list or mode changes to a running engine.
+    pub async fn apply_vpn(&self) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            self.apply_vpn_windows().await
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(())
+        }
+    }
+
+    #[cfg(windows)]
+    async fn apply_vpn_windows(&self) -> Result<(), String> {
+        let _lifecycle = self.lifecycle.lock().await;
+        if !self.is_on() {
+            return Ok(());
+        }
+        let settings = self.settings();
+        let configs = self
+            .read_vpn_configs()
+            .await
+            .map_err(|err| format!("Couldn't read VPN configs: {err}"))?;
+        let config = self.make_vpn_config(&settings, configs);
+        let want_vpn = !config.configs.is_empty();
+        let have_vpn = self.links.dns_needs_tunnel();
+        if want_vpn != have_vpn {
+            self.turn_off_locked(false).await;
+            return self.turn_on_locked().await;
+        }
+        let engine = self.engine.lock().await;
+        if let Some(engine) = engine.as_ref() {
+            engine.set_vpn(config);
+        }
+        Ok(())
     }
 
     /// Starts capturing. Needs administrator rights.
@@ -131,23 +226,15 @@ impl AppState {
         self.busy.store(true, Ordering::Relaxed);
         let settings = self.settings();
         #[cfg(windows)]
-        let vpn = {
-            let configs: Vec<PoolConfig> = match pool_configs(&self.vpn_dir) {
-                Ok(configs) => configs,
-                Err(err) => {
-                    self.busy.store(false, Ordering::Relaxed);
-                    log::error!("could not read VPN configs: {err}");
-                    let message = format!("Couldn't turn on: {err}");
-                    *self.error.lock().unwrap() = Some(message.clone());
-                    return Err(message);
-                }
-            };
-            Some(VpnConfig {
-                configs,
-                networks: Vec::new(),
-                relaxed: settings.vpn_mode == VpnMode::Relaxed,
-                reorders: 0,
-            })
+        let vpn = match self.read_vpn_configs().await {
+            Ok(configs) => Some(self.make_vpn_config(&settings, configs)),
+            Err(err) => {
+                self.busy.store(false, Ordering::Relaxed);
+                log::error!("could not read VPN configs: {err}");
+                let message = format!("Couldn't turn on: {err}");
+                *self.error.lock().unwrap() = Some(message.clone());
+                return Err(message);
+            }
         };
         let config = EngineConfig {
             dns: settings.dns.clone(),
@@ -203,15 +290,8 @@ impl AppState {
 
     /// Applies settings the engine only reads at start (DNS, VPN).
     pub async fn restart(&self) -> Result<(), String> {
-        self.restart_if(|_| true).await
-    }
-
-    /// Restarts a running engine if `needed` still holds once any start or
-    /// stop under way is done; asking earlier would miss an engine that is
-    /// starting with the old settings.
-    pub async fn restart_if(&self, needed: impl FnOnce(&Links) -> bool) -> Result<(), String> {
         let _lifecycle = self.lifecycle.lock().await;
-        if !self.is_on() || !needed(&self.links) {
+        if !self.is_on() {
             return Ok(());
         }
         self.turn_off_locked(false).await;

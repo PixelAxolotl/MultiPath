@@ -66,8 +66,10 @@ pub fn run() {
             commands::set_link_enabled,
             commands::set_link_weight,
             commands::set_option,
-            commands::attach_vpn,
-            commands::detach_vpn,
+            commands::add_vpn_configs,
+            commands::remove_vpn_config,
+            commands::order_vpn_configs,
+            commands::order_vpn_networks,
             commands::list_connections,
             commands::prepare_update_install,
         ])

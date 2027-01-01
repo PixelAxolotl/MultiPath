@@ -4,7 +4,7 @@
 //! The engine owns the adapter, the capture routes and the relays. Keeping
 //! the link list fresh and probing health is the caller's job.
 
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod assign;
 mod flows;
 mod gate;
@@ -31,6 +31,7 @@ use tokio::task::JoinHandle;
 #[cfg(not(target_os = "macos"))]
 use tun::AbstractDevice;
 
+pub use assign::ordered;
 pub use flows::{Flow, Flows};
 #[cfg(target_os = "macos")]
 pub use privileged::{run_helper, HELPER_ARG};
@@ -181,7 +182,6 @@ impl Engine {
 
     /// Applied by the app when the VPN list changes while running.
     #[cfg(windows)]
-    #[allow(dead_code)]
     pub fn set_vpn(&self, config: VpnConfig) {
         if let Some(vpn) = &self.vpn {
             vpn.set_config(config);
