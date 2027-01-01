@@ -19,7 +19,7 @@ use tun::AbstractDevice;
 use super::assign::{self, Inputs};
 use super::{wintun_path, VPN_TUN_PREFIX};
 use crate::net::dial;
-use crate::net::links::{Egress, EgressPolicy, HealthState, LinkInfo, Links, VpnNote};
+use crate::net::links::{Egress, EgressPolicy, HealthState, Link, LinkInfo, Links, VpnNote};
 use crate::net::router::Router;
 use crate::net::wg::config::{parse, WgConfig};
 use crate::net::wg::pump;
@@ -460,6 +460,7 @@ impl<O: TunnelOps> Manager<O> {
         }
 
         let mut down_failed = Vec::new();
+        let mut recovered = Vec::new();
         for (network, run) in self.running.iter_mut() {
             let Some(link) = all_links.iter().find(|l| &l.id == network) else {
                 continue;
@@ -467,7 +468,11 @@ impl<O: TunnelOps> Manager<O> {
             if link.epoch() != run.epoch {
                 continue;
             }
-            if link.health.lock().unwrap().state == HealthState::Down {
+            let health = link.health.lock().unwrap().state;
+            if health == HealthState::Up {
+                recovered.push((network.clone(), run.config.name.clone()));
+            }
+            if health == HealthState::Down {
                 let since = *run.down_since.get_or_insert(now);
                 if now.duration_since(since) >= FAILOVER_AFTER {
                     down_failed.push((network.clone(), run.config.name.clone()));
@@ -475,6 +480,9 @@ impl<O: TunnelOps> Manager<O> {
             } else {
                 run.down_since = None;
             }
+        }
+        for pair in &recovered {
+            self.failed.remove(pair);
         }
         for (network, config_name) in down_failed {
             self.failed.insert((network, config_name), now);
@@ -542,11 +550,23 @@ impl<O: TunnelOps> Manager<O> {
             let wanted = assigned.get(&link.id).and_then(|name| desired.get(name));
             let same = wanted.is_some_and(|wanted| same_config(&run.config, wanted));
             let current = link.epoch() == run.epoch;
-            let failed_pair = self
-                .failed
-                .contains_key(&(link.id.clone(), run.config.name.clone()));
-            if !(same && current && !failed_pair) {
+            // A silent tunnel with no spare to move to keeps running: WireGuard
+            // retries by itself, so it's back as soon as the network is.
+            if !(same && current) {
                 stop_list.push(link.id.clone());
+            }
+        }
+
+        // Everything that may not send directly is blocked before anything slow.
+        let may_send_directly =
+            |id: &String| config.relaxed && active.contains(id) && !assigned.contains_key(id);
+        for link in &all_links {
+            let keeps_tunnel = self.running.contains_key(&link.id) && !stop_list.contains(&link.id);
+            if keeps_tunnel || may_send_directly(&link.id) {
+                continue;
+            }
+            if !self.set_path(link, Egress::Blocked) {
+                return true;
             }
         }
 
@@ -580,27 +600,11 @@ impl<O: TunnelOps> Manager<O> {
             }
         }
 
-        for network in &networks {
-            if !assigned.contains_key(network) || self.running.contains_key(network) {
-                continue;
-            }
-            let Some(link) = all_links.iter().find(|l| &l.id == network).cloned() else {
-                continue;
-            };
-            let current_epoch = link.epoch();
-            let already = link.egress() == Egress::Blocked
-                && self.managed_epochs.get(network).copied() == Some(current_epoch);
-            if already {
-                continue;
-            }
-            if self.stopping() {
+        for link in &all_links {
+            if may_send_directly(&link.id) && !self.set_path(link, Egress::Direct) {
                 return true;
             }
-            if let Some(new_epoch) = link.set_egress_if(current_epoch, Egress::Blocked) {
-                self.managed_epochs.insert(network.clone(), new_epoch);
-            }
         }
-
         for network in &networks {
             if self.stopping() || self.config_rx.has_changed().unwrap_or(false) {
                 return true;
@@ -711,32 +715,24 @@ impl<O: TunnelOps> Manager<O> {
             }
         }
 
-        if self.stopping() || self.config_rx.has_changed().unwrap_or(false) {
+        false
+    }
+
+    /// Sets a network's path and remembers its epoch. False once stopping.
+    fn set_path(&mut self, link: &Link, egress: Egress) -> bool {
+        // Read before the stop check: after a stop restores the policy, this
+        // epoch is out of date and the change below is refused.
+        let epoch = link.epoch();
+        if self.stopping() {
+            return false;
+        }
+        if link.egress() == egress && self.managed_epochs.get(&link.id) == Some(&epoch) {
             return true;
         }
-        for link in &all_links {
-            if assigned.contains_key(&link.id) {
-                continue;
-            }
-            let wanted = if config.relaxed && active.contains(&link.id) {
-                Egress::Direct
-            } else {
-                Egress::Blocked
-            };
-            let current_epoch = link.epoch();
-            if link.egress() == wanted
-                && self.managed_epochs.get(&link.id).copied() == Some(current_epoch)
-            {
-                continue;
-            }
-            if self.stopping() {
-                return true;
-            }
-            if let Some(new_epoch) = link.set_egress_if(current_epoch, wanted) {
-                self.managed_epochs.insert(link.id.clone(), new_epoch);
-            }
+        if let Some(epoch) = link.set_egress_if(epoch, egress) {
+            self.managed_epochs.insert(link.id.clone(), epoch);
         }
-        false
+        true
     }
 }
 
@@ -1363,6 +1359,59 @@ mod tests {
         wait_until(|| fake.start_on("A", "c2") == 1 && fake.active().contains("c2")).await;
         assert_eq!(fake.stops().iter().filter(|name| *name == "c1").count(), 1);
         assert!(fake.violations().is_empty(), "{:?}", fake.violations());
+        vpn.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_config_without_a_spare_keeps_its_tunnel() {
+        let links = test_links(&["A"]);
+        let router = router(&links);
+        let fake = Fake::new();
+        let vpn = start_fake(vpn_config(&["A"], &["c1"], false), &links, &router, &fake).await;
+        wait_until(|| fake.active().contains("c1")).await;
+        let a = links.get("A").unwrap();
+        let epoch = a.epoch();
+        a.record_failure();
+        a.record_failure();
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        // WireGuard keeps trying by itself, so the tunnel must still be there
+        // when the network comes back.
+        assert!(fake.stop_starts().is_empty());
+        assert_eq!(a.epoch(), epoch);
+
+        a.record_success(Some(10));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        vpn.set_config(vpn_config(&["A"], &["c1", "c2"], false));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            fake.starts_of("c2"),
+            0,
+            "a recovered tunnel moved to a spare"
+        );
+        assert_eq!(a.epoch(), epoch);
+        vpn.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lockdown_blocks_networks_before_any_tunnel_starts() {
+        let links = test_links(&["A", "B"]);
+        let router = router(&links);
+        let fake = Fake::new();
+        let mut cfg = vpn_config(&["A", "B"], &["c1"], true);
+        let vpn = start_fake(cfg.clone(), &links, &router, &fake).await;
+        let b = links.get("B").unwrap();
+        wait_until(|| fake.active().contains("c1") && b.egress() == Egress::Direct).await;
+
+        let stop_gate = fake.gate_stop("c1");
+        cfg.relaxed = false;
+        cfg.configs[0].modified = Some(UNIX_EPOCH + Duration::from_secs(99));
+        vpn.set_config(cfg);
+        stop_gate.enter().await;
+        assert_eq!(b.egress(), Egress::Blocked);
+        stop_gate.release();
+        wait_until(|| fake.start_on("A", "c1") == 2).await;
         vpn.stop().await;
     }
 
