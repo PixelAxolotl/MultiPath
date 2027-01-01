@@ -3,7 +3,7 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -92,6 +92,7 @@ pub struct Router {
     policy: RwLock<Policy>,
     sticky: Sticky,
     direct_sticky: Sticky,
+    bypass_epoch: AtomicU64,
 }
 
 impl Router {
@@ -102,21 +103,32 @@ impl Router {
             policy: RwLock::new(policy),
             sticky: Sticky::default(),
             direct_sticky: Sticky::default(),
+            bypass_epoch: AtomicU64::new(0),
         }
     }
 
     pub fn set_policy(&self, policy: Policy) {
-        let was_sticky = self.policy.read().unwrap().sticky;
+        let (was_sticky, bypass_changed) = {
+            let current = self.policy.read().unwrap();
+            (current.sticky, current.bypass != policy.bypass)
+        };
         if was_sticky && !policy.sticky {
             self.sticky.clear();
             self.direct_sticky.clear();
         }
         self.links.set_bypass_listed(!policy.bypass.is_empty());
         *self.policy.write().unwrap() = policy;
+        if bypass_changed {
+            self.bypass_epoch.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn enabled(&self, link_id: &str) -> bool {
         self.policy.read().unwrap().link(link_id).enabled
+    }
+
+    pub fn bypass_epoch(&self) -> u64 {
+        self.bypass_epoch.load(Ordering::Relaxed)
     }
 
     fn bypass_ready(&self, dest: SocketAddr) -> bool {

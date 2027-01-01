@@ -94,8 +94,8 @@ fn parse_endpoint(text: &str) -> Option<(Option<IpAddr>, u16)> {
     Some((Some(host.parse().ok()?), port))
 }
 
-/// Direct flows aren't supported outside Windows, so the lookup stays unclear.
-pub fn socket_owner(_tcp: bool, _local: std::net::SocketAddr) -> Option<u32> {
+/// Direct flows aren't supported outside Windows, so no socket table is read.
+pub fn socket_table(_tcp: bool) -> Option<Vec<crate::sys::SocketRow>> {
     None
 }
 

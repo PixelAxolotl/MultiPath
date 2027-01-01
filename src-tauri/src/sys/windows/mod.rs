@@ -21,6 +21,6 @@ pub use instance::Instance;
 pub use prefix_policy::PreferIpv4;
 pub use routes::{Address, Route};
 pub use sockets::{
-    is_oversized_datagram, pin_socket_to_interface, process_name, socket_owner, socket_owners,
-    socket_processes,
+    is_oversized_datagram, pin_socket_to_interface, process_name, socket_owners, socket_processes,
+    socket_table,
 };

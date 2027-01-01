@@ -11,6 +11,7 @@ mod assign;
 mod flows;
 mod gate;
 mod icmp;
+mod owners;
 #[cfg(target_os = "macos")]
 mod privileged;
 mod sniff;
@@ -52,6 +53,7 @@ use crate::sys::LooseRpFilter;
 use crate::sys::PreferIpv4;
 use crate::sys::Route;
 use flows::FlowGuard;
+use owners::Owners;
 
 /// Name of the virtual adapter MultiPath creates. macOS names every utun
 /// itself (`utunN`), so there the adapter is known by its address.
@@ -206,10 +208,17 @@ async fn start_unix(
 
     let stack = IpStack::new(stack_config(), gate::Gate::new(device, router.clone()));
     let flows = Arc::new(Flows::default());
+    let owners = Arc::new(Owners::new());
     let (stop, stopped) = watch::channel(false);
     let sweep_router = router.clone();
     let tasks = vec![
-        tokio::spawn(accept(stack, router, flows.clone(), stopped.clone())),
+        tokio::spawn(accept(
+            stack,
+            router,
+            flows.clone(),
+            owners,
+            stopped.clone(),
+        )),
         tokio::spawn(close_flows_on_lost_links(
             links,
             sweep_router,
@@ -263,12 +272,14 @@ async fn start_windows(
     let stack_port = adapter.attach_stack();
     let stack = IpStack::new(stack_config(), gate::Gate::new(stack_port, router.clone()));
     let flows = Arc::new(Flows::default());
+    let owners = Arc::new(Owners::new());
     let (stop, stopped) = watch::channel(false);
     let tasks = vec![
         tokio::spawn(accept(
             stack,
             router.clone(),
             flows.clone(),
+            owners,
             stopped.clone(),
         )),
         tokio::spawn(close_flows_on_lost_links(
@@ -459,12 +470,13 @@ async fn accept(
     mut stack: IpStack,
     router: Arc<Router>,
     flows: Arc<Flows>,
+    owners: Arc<Owners>,
     mut stop: watch::Receiver<bool>,
 ) {
     loop {
         tokio::select! {
             stream = stack.accept() => match stream {
-                Ok(stream) => dispatch(stream, &router, &flows),
+                Ok(stream) => dispatch(stream, &router, &flows, &owners),
                 Err(err) => {
                     log::error!("packet stack stopped: {err}");
                     break;
@@ -476,15 +488,23 @@ async fn accept(
     flows.abort_all();
 }
 
-fn dispatch(stream: IpStackStream, router: &Arc<Router>, flows: &Arc<Flows>) {
+fn dispatch(stream: IpStackStream, router: &Arc<Router>, flows: &Arc<Flows>, owners: &Arc<Owners>) {
     match stream {
         IpStackStream::Tcp(tcp) => {
             let flow = flows.open(Proto::Tcp, tcp.local_addr(), tcp.peer_addr());
-            spawn_flow(flows, flow.clone(), tcp::handle(tcp, router.clone(), flow));
+            spawn_flow(
+                flows,
+                flow.clone(),
+                tcp::handle(tcp, router.clone(), flow, owners.clone()),
+            );
         }
         IpStackStream::Udp(udp) => {
             let flow = flows.open(Proto::Udp, udp.local_addr(), udp.peer_addr());
-            spawn_flow(flows, flow.clone(), udp::handle(udp, router.clone(), flow));
+            spawn_flow(
+                flows,
+                flow.clone(),
+                udp::handle(udp, router.clone(), flow, owners.clone()),
+            );
         }
         IpStackStream::UnknownTransport(packet) => {
             tokio::spawn(icmp::handle(packet, router.clone()));
@@ -545,19 +565,31 @@ fn close_lost_flows(links: &Links, router: &Router, flows: &Flows) {
 
 /// Works out whether a flow's program is on the skip-VPN list, off the async
 /// threads. Nothing is looked up while the list is empty or VPN mode is off.
-pub(crate) async fn flow_via(router: &Router, flow: &Flow) -> Via {
+pub(crate) async fn flow_via(router: &Router, flow: &Flow, owners: &Owners) -> Via {
     if !router.needs_app_lookup(flow.dst) {
         return Via::Vpn;
     }
     let tcp = flow.proto == Proto::Tcp;
-    let local = flow.src;
-    let app = tokio::task::spawn_blocking(move || {
-        crate::sys::socket_owner(tcp, local).and_then(crate::sys::process_name)
-    })
-    .await
-    .ok()
-    .flatten();
-    router.via_for(flow.dst, || app)
+    let epoch = router.bypass_epoch();
+    if !tcp && owners.negative_hit(flow.src, epoch) {
+        return Via::Vpn;
+    }
+    let Some(rows) = owners.rows(tcp).await else {
+        return Via::Vpn;
+    };
+    let remote = tcp.then_some(flow.dst);
+    let Some(pid) = crate::sys::owner(&rows, tcp, flow.src, remote) else {
+        return Via::Vpn;
+    };
+    let Some(app) = owners.process_name(pid).await else {
+        return Via::Vpn;
+    };
+    let via = router.via_for(flow.dst, || Some(app));
+    if !tcp && via == Via::Vpn {
+        // Only "not listed" is cached: a late list change keeps an app in the VPN for up to 5 s, never sends it Direct by mistake.
+        owners.cache_negative(flow.src, epoch);
+    }
+    via
 }
 
 #[cfg(test)]

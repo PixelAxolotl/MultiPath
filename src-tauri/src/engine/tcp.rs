@@ -10,6 +10,7 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use super::flows::Flow;
+use super::owners::Owners;
 use super::sniff::{self, Sniff, MAX_SNIFF_BYTES};
 use crate::net::router::{Lease, Router};
 
@@ -25,9 +26,14 @@ const COPY_BUFFER_MAX: usize = 64 * 1024;
 /// How long the close may wait for the app to take what was already sent.
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
-pub async fn handle(mut inbound: IpStackTcpStream, router: Arc<Router>, flow: Arc<Flow>) {
+pub async fn handle(
+    mut inbound: IpStackTcpStream,
+    router: Arc<Router>,
+    flow: Arc<Flow>,
+    owners: Arc<Owners>,
+) {
     let dst = flow.dst;
-    let via = super::flow_via(&router, &flow).await;
+    let via = super::flow_via(&router, &flow, &owners).await;
     // No network can carry it (IPv6 switched off, or on no network): close it
     // at once instead of first waiting for the site name.
     if router.choose_dest(dst, None, &[], via).is_none() {
