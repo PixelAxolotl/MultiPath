@@ -285,8 +285,8 @@ button.chip:hover {
 
 .ring circle {
   transition:
-    stroke-dasharray 400ms ease-out,
-    stroke-dashoffset 400ms ease-out;
+    stroke-dasharray 1100ms linear,
+    stroke-dashoffset 1100ms linear;
 }
 
 .ring-label {
@@ -298,11 +298,11 @@ button.chip:hover {
   justify-content: center;
 }
 
-/* In step with the numbers, which count for as long. */
+/* In step with the numbers: the same time and constant speed as useSmoothed. */
 .ring-segment {
   transition:
-    stroke-dasharray 400ms ease-out,
-    stroke-dashoffset 400ms ease-out;
+    stroke-dasharray 1100ms linear,
+    stroke-dashoffset 1100ms linear;
 }
 
 .ring-total {
@@ -445,7 +445,7 @@ button.chip:hover {
 .share-fill {
   height: 100%;
   border-radius: 2px;
-  transition: width 400ms ease-out;
+  transition: width 1100ms linear;
 }
 
 /* Off callout */

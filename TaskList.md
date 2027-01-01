@@ -197,6 +197,6 @@ updater key and are installed only after the user confirms. The popup stays as d
 
 - [x] Once-a-second timers drop the ticks missed during a sleep instead of replaying them all on waking
 - [x] Shown speeds are smoothed over a few seconds and measured against the real time between ticks; the balancer still uses the unsmoothed peak
-- [x] Every speed in the popup counts to its new value together, and the ring's segments glide; the connections list sorts by the smoothed speed
+- [x] Every speed in the popup moves to its new value together, at a constant speed across the whole second, and so do the ring and bars; the connections list sorts by the smoothed speed
 - [x] The ring blends from connections to downloads as traffic starts, instead of flipping between them
 - [ ] Live test on Windows 11: wake from sleep with the popup open (needs the user)
