@@ -1,18 +1,23 @@
 //! Keeps checking that every network can actually reach the internet, so a
 //! Wi-Fi with no backhaul or an unplugged phone drops out of rotation.
 
+use std::collections::HashMap;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
+use tokio::time::Instant as TokioInstant;
 
 use super::dial;
-use super::links::{Link, LinkInfo, Links};
+use super::links::{Egress, HealthState, Link, LinkInfo, Links};
 
 pub const PROBE_INTERVAL: Duration = Duration::from_secs(5);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// How often links are checked for a new epoch or a health reset.
+const WATCH_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Anycast HTTPS endpoints. A TCP handshake is enough: it proves the path
 /// works without sending anything.
@@ -43,9 +48,13 @@ async fn probe_ipv6(link: &Link) -> Option<bool> {
 }
 
 /// Probes `link` and records the result.
-async fn check(link: &Link) {
+async fn check<F, Fut>(link: Arc<Link>, probe: Arc<F>)
+where
+    F: Fn(Arc<Link>) -> Fut,
+    Fut: Future<Output = Option<u32>>,
+{
     let epoch = link.epoch();
-    let (rtt, ipv6_ok) = tokio::join!(probe(link), probe_ipv6(link));
+    let (rtt, ipv6_ok) = tokio::join!(probe.as_ref()(link.clone()), probe_ipv6(link.as_ref()));
     // A path change resets health; a result for the old one is stale.
     if link.epoch() != epoch {
         return;
@@ -58,7 +67,7 @@ async fn check(link: &Link) {
             // One miss can be a lost packet. Asking again at once, rather
             // than after the interval, takes a dead link out in seconds.
             if link.usable() {
-                let retry = probe(link).await;
+                let retry = probe.as_ref()(link.clone()).await;
                 if link.epoch() == epoch {
                     match retry {
                         Some(ms) => link.record_success(Some(ms)),
@@ -81,29 +90,533 @@ async fn reach(info: &LinkInfo, targets: [&str; 2]) -> Option<u32> {
     None
 }
 
-/// Probes every present link, side by side, until `stop` turns true.
-pub async fn run(links: Arc<Links>, mut stop: watch::Receiver<bool>) {
+struct Tracked {
+    link: Arc<Link>,
+    epoch: u64,
+    health: HealthState,
+    next_due: TokioInstant,
+    inflight: HashMap<u64, AbortHandle>,
+    /// Health was reset while the current epoch's probe was in flight.
+    reprobe: bool,
+}
+
+/// Probes every present link on its own schedule, and at once when its path
+/// changes, until `stop` turns true.
+pub async fn run(links: Arc<Links>, stop: watch::Receiver<bool>) {
+    run_with(links, stop, |link| async move { probe(&link).await }).await;
+}
+
+async fn run_with<F, Fut>(links: Arc<Links>, mut stop: watch::Receiver<bool>, probe: F)
+where
+    F: Fn(Arc<Link>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Option<u32>> + Send + 'static,
+{
+    if *stop.borrow() {
+        return;
+    }
+    let probe = Arc::new(probe);
+    let mut probes = JoinSet::new();
+    let mut tracked: HashMap<String, Tracked> = HashMap::new();
+
     loop {
-        let mut probes = JoinSet::new();
-        for link in links.present() {
-            probes.spawn(async move { check(&link).await });
+        let now = TokioInstant::now();
+        let present = links.present();
+        tracked.retain(|id, t| {
+            if present.iter().any(|link| link.id == *id) {
+                return true;
+            }
+            for (_, handle) in t.inflight.drain() {
+                handle.abort();
+            }
+            false
+        });
+        for link in present {
+            let epoch = link.epoch();
+            let health = link.health.lock().unwrap().state;
+            let tracked_link = tracked.entry(link.id.clone()).or_insert_with(|| Tracked {
+                epoch,
+                health,
+                next_due: now,
+                inflight: HashMap::new(),
+                reprobe: false,
+                link: link.clone(),
+            });
+            tracked_link.link = link;
+            if tracked_link.epoch != epoch {
+                tracked_link.epoch = epoch;
+                tracked_link.next_due = now;
+                tracked_link.reprobe = false;
+            } else if health == HealthState::Unknown && tracked_link.health != HealthState::Unknown
+            {
+                // An address change outside VPN mode resets health without
+                // moving the epoch.
+                if tracked_link.inflight.contains_key(&epoch) {
+                    tracked_link.reprobe = true;
+                } else {
+                    tracked_link.next_due = now;
+                }
+            }
+            tracked_link.health = health;
         }
-        while probes.join_next().await.is_some() {}
+
+        for t in tracked.values_mut() {
+            if t.next_due > now {
+                continue;
+            }
+            if t.link.egress() == Egress::Blocked {
+                t.next_due = now + PROBE_INTERVAL;
+                continue;
+            }
+            if t.inflight.contains_key(&t.epoch) {
+                continue;
+            }
+            let link = t.link.clone();
+            let id = link.id.clone();
+            let epoch = t.epoch;
+            let probe = probe.clone();
+            let handle = probes.spawn(async move {
+                check(link, probe).await;
+                (id, epoch)
+            });
+            t.inflight.insert(epoch, handle);
+        }
+
+        let mut wake = now + WATCH_INTERVAL;
+        for t in tracked.values() {
+            if !t.inflight.contains_key(&t.epoch) && t.next_due < wake {
+                wake = t.next_due;
+            }
+        }
 
         tokio::select! {
-            _ = tokio::time::sleep(PROBE_INTERVAL) => {}
-            // A dropped sender means the engine is gone.
-            changed = stop.changed() => if changed.is_err() { return },
+            biased;
+            changed = stop.changed() => {
+                // A dropped sender means the engine is gone.
+                if changed.is_err() || *stop.borrow() {
+                    return;
+                }
+            }
+            done = probes.join_next(), if !probes.is_empty() => {
+                let Some(result) = done else { continue };
+                match result {
+                    Ok((id, epoch)) => {
+                        if let Some(t) = tracked.get_mut(&id) {
+                            t.inflight.remove(&epoch);
+                            if t.epoch == epoch {
+                                finish(t);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let owner = tracked.iter().find_map(|(id, t)| {
+                            t.inflight
+                                .iter()
+                                .find(|(_, handle)| handle.id() == err.id())
+                                .map(|(epoch, _)| (id.clone(), *epoch))
+                        });
+                        if let Some((id, epoch)) = owner {
+                            if let Some(t) = tracked.get_mut(&id) {
+                                t.inflight.remove(&epoch);
+                                if t.epoch == epoch {
+                                    finish(t);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(wake) => {}
         }
-        if *stop.borrow() {
-            return;
-        }
+    }
+}
+
+fn finish(t: &mut Tracked) {
+    if t.reprobe {
+        t.reprobe = false;
+        t.next_due = TokioInstant::now();
+    } else {
+        t.next_due = TokioInstant::now() + PROBE_INTERVAL;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::links::{Egress, HealthState};
+    use std::collections::{HashMap, VecDeque};
+    use std::future::Future;
+    use std::net::Ipv4Addr;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use tokio::sync::watch;
+    use tokio::task::JoinHandle;
+    use tokio::time::Instant as TokioInstant;
+
+    fn test_info(id: &str) -> LinkInfo {
+        LinkInfo {
+            if_index: id.bytes().next().unwrap_or(1) as u32,
+            name: id.into(),
+            description: String::new(),
+            kind: "wifi",
+            ipv4: Some(Ipv4Addr::new(192, 168, 1, 2)),
+            ipv6: None,
+            gateway: None,
+            speed_bps: None,
+            present: true,
+        }
+    }
+
+    fn test_link(id: &str) -> Arc<Link> {
+        Arc::new(Link::new(id.into(), test_info(id)))
+    }
+
+    #[derive(Clone, Default)]
+    struct Fake {
+        state: Arc<Mutex<FakeState>>,
+    }
+
+    #[derive(Default)]
+    struct FakeState {
+        calls: Vec<(String, TokioInstant)>,
+        defaults: HashMap<String, (Duration, Option<u32>)>,
+        plans: HashMap<String, VecDeque<(Duration, Option<u32>)>>,
+    }
+
+    impl FakeState {
+        fn next(&mut self, id: &str) -> (Duration, Option<u32>) {
+            if let Some(step) = self.plans.get_mut(id).and_then(VecDeque::pop_front) {
+                return step;
+            }
+            self.defaults
+                .get(id)
+                .copied()
+                .unwrap_or((Duration::ZERO, Some(20)))
+        }
+    }
+
+    impl Fake {
+        fn always(&self, id: &str, delay: Duration, result: Option<u32>) {
+            self.state
+                .lock()
+                .unwrap()
+                .defaults
+                .insert(id.into(), (delay, result));
+        }
+
+        fn plan(&self, id: &str, delay: Duration, result: Option<u32>) {
+            self.state
+                .lock()
+                .unwrap()
+                .plans
+                .entry(id.into())
+                .or_default()
+                .push_back((delay, result));
+        }
+
+        fn runnable(
+            &self,
+        ) -> impl Fn(Arc<Link>) -> Pin<Box<dyn Future<Output = Option<u32>> + Send>>
+               + Send
+               + Sync
+               + 'static {
+            let state = self.state.clone();
+            move |link| -> Pin<Box<dyn Future<Output = Option<u32>> + Send>> {
+                let state = state.clone();
+                Box::pin(async move {
+                    let (delay, result) = {
+                        let mut state = state.lock().unwrap();
+                        state.calls.push((link.id.clone(), TokioInstant::now()));
+                        state.next(&link.id)
+                    };
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    result
+                })
+            }
+        }
+
+        fn calls_for(&self, id: &str) -> Vec<TokioInstant> {
+            self.state
+                .lock()
+                .unwrap()
+                .calls
+                .iter()
+                .filter(|(name, _)| name == id)
+                .map(|(_, at)| *at)
+                .collect()
+        }
+    }
+
+    fn start(links: &Arc<Links>, fake: &Fake) -> (watch::Sender<bool>, JoinHandle<()>) {
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(run_with(links.clone(), rx, fake.runnable()));
+        (tx, handle)
+    }
+
+    async fn settle() {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn stop(tx: watch::Sender<bool>, handle: JoinHandle<()>) {
+        let _ = tx.send(true);
+        tokio::time::timeout(Duration::from_millis(100), handle)
+            .await
+            .expect("health loop did not stop")
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_link_doesnt_delay_another() {
+        let links = Arc::new(Links::from_list(vec![test_link("A"), test_link("B")]));
+        let fake = Fake::default();
+        fake.plan("A", Duration::from_secs(30), Some(20));
+        let (tx, handle) = start(&links, &fake);
+        settle().await;
+        assert_eq!(fake.calls_for("A").len(), 1);
+        assert_eq!(fake.calls_for("B").len(), 1);
+
+        tokio::time::sleep(Duration::from_secs(6)).await;
+
+        assert_eq!(
+            fake.calls_for("A").len(),
+            1,
+            "the slow link was probed twice while its first probe was in flight"
+        );
+        let b = fake.calls_for("B");
+        assert_eq!(b.len(), 2, "the slow link delayed another");
+        assert_eq!(b[1] - b[0], PROBE_INTERVAL);
+        stop(tx, handle).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn epoch_change_is_probed_promptly() {
+        let a = test_link("A");
+        let links = Arc::new(Links::from_list(vec![a.clone()]));
+        let fake = Fake::default();
+        let (tx, handle) = start(&links, &fake);
+        settle().await;
+        assert_eq!(fake.calls_for("A").len(), 1);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        let changed = TokioInstant::now();
+        a.set_egress(Egress::Tunnel {
+            if_index: 42,
+            ipv4: Ipv4Addr::new(10, 9, 0, 2),
+        });
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        let calls = fake.calls_for("A");
+        assert_eq!(calls.len(), 2, "new epoch was not probed");
+        assert!(calls[1] - changed <= Duration::from_millis(250));
+        assert!(calls[1] - calls[0] < PROBE_INTERVAL);
+        stop(tx, handle).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn epoch_change_while_a_probe_is_in_flight_probes_the_new_epoch() {
+        let a = test_link("A");
+        let links = Arc::new(Links::from_list(vec![a.clone()]));
+        let fake = Fake::default();
+        fake.plan("A", Duration::from_secs(1), Some(10));
+        fake.plan("A", Duration::ZERO, None);
+        fake.plan("A", Duration::ZERO, None);
+        let (tx, handle) = start(&links, &fake);
+        settle().await;
+        assert_eq!(fake.calls_for("A").len(), 1);
+
+        let changed = TokioInstant::now();
+        a.set_egress(Egress::Tunnel {
+            if_index: 42,
+            ipv4: Ipv4Addr::new(10, 9, 0, 2),
+        });
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        let calls = fake.calls_for("A");
+        assert_eq!(calls.len(), 3, "new epoch and its retry did not run");
+        assert!(calls[1] - changed <= Duration::from_millis(250));
+        assert_eq!(a.health.lock().unwrap().state, HealthState::Down);
+
+        tokio::time::sleep(Duration::from_millis(850)).await;
+        assert_eq!(
+            a.health.lock().unwrap().state,
+            HealthState::Down,
+            "the old epoch's result was recorded"
+        );
+        assert_eq!(fake.calls_for("A").len(), 3);
+        stop(tx, handle).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unknown_health_reset_is_probed_promptly_without_an_epoch_change() {
+        let a = test_link("A");
+        let links = Arc::new(Links::from_list(vec![a.clone()]));
+        let fake = Fake::default();
+        let (tx, handle) = start(&links, &fake);
+        settle().await;
+        assert_eq!(a.health.lock().unwrap().state, HealthState::Up);
+        let epoch = a.epoch();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        let reset_at = TokioInstant::now();
+        a.health.lock().unwrap().state = HealthState::Unknown;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        let calls = fake.calls_for("A");
+        assert_eq!(a.epoch(), epoch);
+        assert_eq!(calls.len(), 2, "health reset was not probed");
+        assert!(calls[1] - reset_at <= Duration::from_millis(250));
+        assert!(calls[1] - calls[0] < PROBE_INTERVAL);
+        stop(tx, handle).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unchanged_link_keeps_the_five_second_interval() {
+        let links = Arc::new(Links::from_list(vec![test_link("A")]));
+        let fake = Fake::default();
+        let (tx, handle) = start(&links, &fake);
+        settle().await;
+        let first = fake.calls_for("A")[0];
+
+        tokio::time::sleep(Duration::from_millis(4900)).await;
+        assert_eq!(fake.calls_for("A").len(), 1);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let calls = fake.calls_for("A");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1] - first, PROBE_INTERVAL);
+
+        tokio::time::sleep(Duration::from_millis(4800)).await;
+        assert_eq!(fake.calls_for("A").len(), 2);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let calls = fake.calls_for("A");
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[2] - calls[1], PROBE_INTERVAL);
+        stop(tx, handle).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_single_miss_is_retried_before_the_interval() {
+        let a = test_link("A");
+        let links = Arc::new(Links::from_list(vec![a.clone()]));
+        let fake = Fake::default();
+        fake.plan("A", Duration::ZERO, None);
+        fake.plan("A", Duration::ZERO, Some(25));
+        let (tx, handle) = start(&links, &fake);
+        settle().await;
+
+        let calls = fake.calls_for("A");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1], calls[0]);
+        {
+            let health = a.health.lock().unwrap();
+            assert_eq!(health.state, HealthState::Up);
+            assert_eq!(health.latency_ms, Some(25));
+        }
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(fake.calls_for("A").len(), 2);
+        stop(tx, handle).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_link_is_not_looped_before_the_interval() {
+        let a = test_link("A");
+        let links = Arc::new(Links::from_list(vec![a.clone()]));
+        let fake = Fake::default();
+        fake.always("A", Duration::ZERO, None);
+        let (tx, handle) = start(&links, &fake);
+        settle().await;
+
+        assert_eq!(fake.calls_for("A").len(), 2, "first probe and its retry");
+        assert_eq!(a.health.lock().unwrap().state, HealthState::Down);
+        assert!(!a.usable());
+
+        tokio::time::sleep(Duration::from_millis(4900)).await;
+        assert_eq!(
+            fake.calls_for("A").len(),
+            2,
+            "the failing link was probed before the interval"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            fake.calls_for("A").len(),
+            3,
+            "the next check should start at 5 s"
+        );
+        stop(tx, handle).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_blocked_link_is_not_probed() {
+        let a = test_link("A");
+        a.set_egress(Egress::Blocked);
+        let links = Arc::new(Links::from_list(vec![a.clone()]));
+        let fake = Fake::default();
+        let (tx, handle) = start(&links, &fake);
+        settle().await;
+
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        assert!(fake.calls_for("A").is_empty(), "blocked link was probed");
+
+        let changed = TokioInstant::now();
+        a.set_egress(Egress::Direct);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let calls = fake.calls_for("A");
+        assert_eq!(calls.len(), 1, "unblocking was not probed promptly");
+        assert!(calls[0] - changed <= Duration::from_millis(250));
+        stop(tx, handle).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_gone_link_stops_being_tracked() {
+        let links = Arc::new(Links::from_list(vec![test_link("A")]));
+        let fake = Fake::default();
+        fake.plan("A", Duration::from_secs(60), Some(20));
+        let (tx, handle) = start(&links, &fake);
+        settle().await;
+        assert_eq!(fake.calls_for("A").len(), 1);
+
+        links.refresh_with(Vec::new());
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(
+            fake.calls_for("A").len(),
+            1,
+            "the gone link kept being probed"
+        );
+
+        links.refresh_with(vec![("A".into(), test_info("A"))]);
+        let back = TokioInstant::now();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let calls = fake.calls_for("A");
+        assert_eq!(calls.len(), 2, "the link that came back was not probed");
+        assert!(calls[1] - back <= Duration::from_millis(250));
+        stop(tx, handle).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_and_dropped_sender_end_the_loop() {
+        let links = Arc::new(Links::from_list(vec![test_link("A")]));
+        let fake = Fake::default();
+
+        let (tx, handle) = start(&links, &fake);
+        settle().await;
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_millis(100), handle)
+            .await
+            .expect("stop did not end the loop")
+            .unwrap();
+
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(run_with(links.clone(), rx, fake.runnable()));
+        settle().await;
+        drop(tx);
+        tokio::time::timeout(Duration::from_millis(100), handle)
+            .await
+            .expect("a dropped sender did not end the loop")
+            .unwrap();
+    }
 
     /// Probes every network on this machine through a pinned socket. Run
     /// with `cargo test live_probe -- --ignored --nocapture`.
