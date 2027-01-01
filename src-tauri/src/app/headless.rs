@@ -71,6 +71,8 @@ async fn serve(config_dir: PathBuf) -> i32 {
     if let Err(err) = state.turn_on().await {
         eprintln!("{err}");
         state.update_settings(|s| s.on = was_on);
+        #[cfg(windows)]
+        state.release_adapter().await;
         return 1;
     }
 
@@ -95,6 +97,8 @@ async fn serve(config_dir: PathBuf) -> i32 {
         }
     };
     state.turn_off(false).await;
+    #[cfg(windows)]
+    state.release_adapter().await;
     state.update_settings(|s| s.on = was_on);
     state.save_usage();
     code

@@ -358,6 +358,8 @@ struct Running<H> {
     handle: H,
     epoch: u64,
     down_since: Option<tokio::time::Instant>,
+    started_at: tokio::time::Instant,
+    healthy_logged: bool,
 }
 
 struct Manager<O: TunnelOps> {
@@ -491,6 +493,15 @@ impl<O: TunnelOps> Manager<O> {
             let health = link.health.lock().unwrap().state;
             if health == HealthState::Up {
                 recovered.push((network.clone(), run.config.name.clone()));
+                if !run.healthy_logged {
+                    run.healthy_logged = true;
+                    log::info!(
+                        "{}: VPN {} healthy in {} ms (±1 s, health is checked once a second)",
+                        network,
+                        run.config.name,
+                        run.started_at.elapsed().as_millis()
+                    );
+                }
             }
             if health == HealthState::Down {
                 let since = *run.down_since.get_or_insert(now);
@@ -663,6 +674,7 @@ impl<O: TunnelOps> Manager<O> {
                 index,
             };
             let ops = self.ops.clone();
+            let started_at = tokio::time::Instant::now();
             let started = ops.start(request).await;
             match started {
                 Err(err) => {
@@ -704,6 +716,8 @@ impl<O: TunnelOps> Manager<O> {
                                     handle,
                                     epoch: new_epoch,
                                     down_since: None,
+                                    started_at,
+                                    healthy_logged: false,
                                 },
                             );
                             link.set_vpn_note(VpnNote {

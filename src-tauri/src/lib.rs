@@ -87,6 +87,15 @@ pub fn run() {
             app.manage(state);
             tray::create(app.handle())?;
             ticker::spawn(app.handle().clone());
+            // After `clean_up_stale` above, so it cannot remove routes from the
+            // live adapter; turning on waits on the same slot lock if it races.
+            #[cfg(windows)]
+            if elevated {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    handle.state::<AppState>().warm_adapter().await;
+                });
+            }
             if start {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
@@ -121,7 +130,13 @@ pub fn run() {
             if let RunEvent::Exit = event {
                 // Give the PC its own routing back before going.
                 let state = app.state::<AppState>();
-                tauri::async_runtime::block_on(state.turn_off(false));
+                tauri::async_runtime::block_on(async {
+                    state.turn_off(false).await;
+                    // Before the instance lock goes, so a restarting copy finds
+                    // the adapter name free (its open also retries briefly).
+                    #[cfg(windows)]
+                    state.release_adapter().await;
+                });
                 state.save_usage();
                 // A restart after an update starts the new copy before this
                 // one is gone; it must not find this copy still running.

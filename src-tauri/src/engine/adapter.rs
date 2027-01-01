@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tun::AbstractDevice;
 
-use super::{clean_up_stale, tun_config, wintun_path, TUN_METRIC};
+use super::{tun_config, wintun_path, TUN_METRIC};
 use crate::net::wg::translate::{ipv4_source, Translator};
 
 const STACK_CAPACITY: usize = 4096;
@@ -229,19 +229,37 @@ impl SharedAdapter {
                 format!("{} is missing", wintun.display()),
             ));
         }
-        clean_up_stale();
+        // Stale routes from a crashed run are removed by the caller before this
+        // opens, never here: while the engine runs they belong to the live adapter.
+        // Dropping the future awaiting this does not cancel the blocking creation;
+        // a discarded result drops the device halves, closing the adapter.
         let (reader, writer, if_index) = tokio::task::spawn_blocking(
             move || -> io::Result<(RealReader, tun::DeviceWriter, u32)> {
-                let mut config = tun_config();
-                config.metric(TUN_METRIC);
-                config.platform_config(move |p| {
-                    p.wintun_file(wintun.into_os_string());
-                });
-                let device = tun::create(&config).map_err(io::Error::other)?;
-                let if_index = device.tun_index().map_err(io::Error::other)? as u32;
-                let device = tun::AsyncDevice::new(device)?;
-                let (writer, reader) = device.split()?;
-                Ok((RealReader { reader }, writer, if_index))
+                // A restarting copy can still be closing the same-named adapter.
+                let deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    let attempt = || -> io::Result<(RealReader, tun::DeviceWriter, u32)> {
+                        let mut config = tun_config();
+                        config.metric(TUN_METRIC);
+                        config.platform_config(|p| {
+                            p.wintun_file(wintun.clone().into_os_string());
+                        });
+                        let device = tun::create(&config).map_err(io::Error::other)?;
+                        let if_index = device.tun_index().map_err(io::Error::other)? as u32;
+                        let device = tun::AsyncDevice::new(device)?;
+                        let (writer, reader) = device.split()?;
+                        Ok((RealReader { reader }, writer, if_index))
+                    };
+                    match attempt() {
+                        Ok(created) => return Ok(created),
+                        Err(err) => {
+                            if Instant::now() >= deadline {
+                                return Err(err);
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                }
             },
         )
         .await

@@ -32,6 +32,8 @@ pub async fn switch(app: &AppHandle, on: bool) -> Result<(), String> {
     } else {
         sys::relaunch_elevated(&format!("{ELEVATED_ARG} {TURN_ON_ARG}"))
             .map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        state.release_adapter().await;
         app.exit(0);
         Ok(())
     };
@@ -446,6 +448,9 @@ pub async fn prepare_update_install(app: AppHandle) {
     if cfg!(windows) {
         let state = app.state::<AppState>();
         state.turn_off(false).await;
+        // The installer exits this process without `RunEvent::Exit`.
+        #[cfg(windows)]
+        state.release_adapter().await;
         state.save_usage();
     }
 }

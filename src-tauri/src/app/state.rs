@@ -3,11 +3,15 @@
 
 use std::collections::HashMap;
 #[cfg(windows)]
+use std::future::Future;
+#[cfg(windows)]
 use std::io;
 use std::path::PathBuf;
 #[cfg(windows)]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
+use std::sync::Weak;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -18,7 +22,7 @@ use super::settings::Settings;
 use super::settings::VpnMode;
 use super::usage::Usage;
 #[cfg(windows)]
-use crate::engine::{ordered, pool_configs, PoolConfig, VpnConfig};
+use crate::engine::{ordered, pool_configs, PoolConfig, SharedAdapter, VpnConfig};
 use crate::engine::{Engine, EngineConfig, Flows};
 use crate::net::links::Links;
 use crate::net::router::Router;
@@ -48,6 +52,9 @@ pub struct AppState {
     pub usage: Mutex<Usage>,
     usage_path: PathBuf,
     engine: tokio::sync::Mutex<Option<Engine>>,
+    /// The shared adapter, opened at start and kept until the app quits.
+    #[cfg(windows)]
+    adapter: tokio::sync::Mutex<Option<Arc<SharedAdapter>>>,
     /// Serialises starting, stopping and restarting the engine.
     lifecycle: tokio::sync::Mutex<()>,
     /// The running engine's flows, readable without waiting on the engine lock.
@@ -86,6 +93,8 @@ impl AppState {
             usage: Mutex::new(Usage::load(&usage_path)),
             usage_path,
             engine: tokio::sync::Mutex::new(None),
+            #[cfg(windows)]
+            adapter: tokio::sync::Mutex::new(None),
             lifecycle: tokio::sync::Mutex::new(()),
             flows: RwLock::new(None),
             busy: AtomicBool::new(false),
@@ -231,7 +240,33 @@ impl AppState {
         self.turn_on_locked().await
     }
 
+    /// Opens the shared adapter in the background, so turning on reuses it.
+    #[cfg(windows)]
+    pub async fn warm_adapter(&self) {
+        // A failed warm-up is only logged; turning on tries again.
+        if let Err(err) = self.ensure_shared_adapter().await {
+            log::warn!("could not warm up the adapter: {err}");
+        }
+    }
+
+    #[cfg(windows)]
+    async fn ensure_shared_adapter(&self) -> io::Result<Arc<SharedAdapter>> {
+        ensure_adapter(
+            &self.adapter,
+            SharedAdapter::is_running,
+            SharedAdapter::open,
+        )
+        .await
+    }
+
+    /// Drops the shared adapter. Bounded, so quitting during a warm-up cannot hang.
+    #[cfg(windows)]
+    pub async fn release_adapter(&self) {
+        release_adapter_from(&self.adapter, Duration::from_millis(500)).await;
+    }
+
     async fn turn_on_locked(&self) -> Result<(), String> {
+        let started_at = Instant::now();
         let mut engine = self.engine.lock().await;
         if engine.is_some() {
             return Ok(());
@@ -250,7 +285,7 @@ impl AppState {
             }
         };
         #[cfg(windows)]
-        let adapter = match crate::engine::SharedAdapter::open().await {
+        let adapter = match self.ensure_shared_adapter().await {
             Ok(adapter) => adapter,
             Err(err) => {
                 self.busy.store(false, Ordering::Relaxed);
@@ -271,6 +306,7 @@ impl AppState {
         self.busy.store(false, Ordering::Relaxed);
         match started {
             Ok(started) => {
+                log::info!("turned on in {} ms", started_at.elapsed().as_millis());
                 *self.flows.write().unwrap() = Some(started.flows.clone());
                 *self.error.lock().unwrap() = None;
                 *engine = Some(started);
@@ -340,6 +376,65 @@ impl AppState {
     }
 }
 
+#[cfg(windows)]
+const OLD_ADAPTER_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Takes the stored adapter if it is running, otherwise opens a new one. The
+/// slot lock is held across the open, so a second caller waits for a warm-up
+/// under way instead of starting another; if that caller is dropped, the real
+/// opener's blocking creation still finishes and its device is closed rather
+/// than leaked (see `SharedAdapter::open`).
+#[cfg(windows)]
+async fn ensure_adapter<A, F, Fut>(
+    slot: &tokio::sync::Mutex<Option<Arc<A>>>,
+    is_running: impl Fn(&A) -> bool,
+    open: F,
+) -> io::Result<Arc<A>>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = io::Result<Arc<A>>>,
+{
+    let mut guard = slot.lock().await;
+    if let Some(existing) = guard.as_ref() {
+        if is_running(existing) {
+            return Ok(existing.clone());
+        }
+    }
+    if let Some(dead) = guard.take() {
+        let weak = Arc::downgrade(&dead);
+        drop(dead);
+        // Windows cannot have two adapters with the same name, so a port from
+        // the old run must let go before a replacement can be created.
+        wait_until_closed(weak).await;
+    }
+    let started = Instant::now();
+    let adapter = open().await?;
+    log::info!("adapter ready in {} ms", started.elapsed().as_millis());
+    *guard = Some(adapter.clone());
+    Ok(adapter)
+}
+
+#[cfg(windows)]
+async fn wait_until_closed<A>(weak: Weak<A>) {
+    let deadline = tokio::time::Instant::now() + OLD_ADAPTER_CLOSE_TIMEOUT;
+    loop {
+        if weak.upgrade().is_none() || tokio::time::Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Drops the stored adapter if the slot can be taken within `timeout`.
+#[cfg(windows)]
+async fn release_adapter_from<A>(slot: &tokio::sync::Mutex<Option<Arc<A>>>, timeout: Duration) {
+    let taken = tokio::time::timeout(timeout, async { slot.lock().await.take() })
+        .await
+        .ok()
+        .flatten();
+    drop(taken);
+}
+
 /// VPN mode wants configs only when the switch is on, and an unreadable folder
 /// is then an error rather than a silent start without VPN.
 #[cfg(windows)]
@@ -387,5 +482,224 @@ mod tests {
         let denied = || io::Error::new(io::ErrorKind::PermissionDenied, "no access");
         assert!(wanted_vpn_configs(true, Err(denied())).is_err());
         assert!(wanted_vpn_configs(false, Err(denied())).unwrap().is_empty());
+    }
+
+    use std::sync::atomic::AtomicUsize;
+
+    struct FakeAdapter {
+        id: u64,
+        running: AtomicBool,
+    }
+
+    impl FakeAdapter {
+        fn new(id: u64) -> FakeAdapter {
+            FakeAdapter {
+                id,
+                running: AtomicBool::new(true),
+            }
+        }
+    }
+
+    fn fake_running(adapter: &FakeAdapter) -> bool {
+        adapter.running.load(Ordering::SeqCst)
+    }
+
+    async fn yields(n: usize) {
+        for _ in 0..n {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn turning_on_waits_for_the_warm_up() {
+        let slot = Arc::new(tokio::sync::Mutex::new(None::<Arc<FakeAdapter>>));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let opener = {
+            let (calls, entered, gate) = (calls.clone(), entered.clone(), gate.clone());
+            move || {
+                let (calls, entered, gate) = (calls.clone(), entered.clone(), gate.clone());
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    entered.notify_one();
+                    gate.notified().await;
+                    Ok(Arc::new(FakeAdapter::new(1)))
+                }
+            }
+        };
+        let warm = {
+            let slot = slot.clone();
+            tokio::spawn(async move { ensure_adapter(&slot, fake_running, opener).await })
+        };
+        entered.notified().await;
+
+        let turning_on_calls = calls.clone();
+        let turning_on = {
+            let slot = slot.clone();
+            tokio::spawn(async move {
+                ensure_adapter(&slot, fake_running, move || {
+                    turning_on_calls.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(Ok(Arc::new(FakeAdapter::new(2))))
+                })
+                .await
+            })
+        };
+        yields(10).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "turning on opened a second adapter"
+        );
+        assert!(
+            !turning_on.is_finished(),
+            "turning on finished before the warm-up"
+        );
+
+        gate.notify_one();
+        let warmed = warm.await.unwrap().unwrap();
+        let turned_on = turning_on.await.unwrap().unwrap();
+        assert!(Arc::ptr_eq(&warmed, &turned_on));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dead_adapter_is_replaced() {
+        let dead = Arc::new(FakeAdapter {
+            id: 0,
+            running: AtomicBool::new(false),
+        });
+        let slot = tokio::sync::Mutex::new(Some(dead));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let opener_calls = calls.clone();
+        let adapter = ensure_adapter(&slot, fake_running, move || {
+            opener_calls.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Ok(Arc::new(FakeAdapter::new(1))))
+        })
+        .await
+        .unwrap();
+        assert_eq!(adapter.id, 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let stored = slot.lock().await.clone().unwrap();
+        assert!(Arc::ptr_eq(&stored, &adapter));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_warm_up_is_tried_again() {
+        let slot = tokio::sync::Mutex::new(None::<Arc<FakeAdapter>>);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let first_calls = calls.clone();
+        let failed = ensure_adapter(&slot, fake_running, move || {
+            first_calls.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Err(io::Error::other("opening failed")))
+        })
+        .await;
+        assert!(failed.is_err());
+        assert!(slot.lock().await.is_none());
+
+        let second_calls = calls.clone();
+        let adapter = ensure_adapter(&slot, fake_running, move || {
+            second_calls.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Ok(Arc::new(FakeAdapter::new(1))))
+        })
+        .await
+        .unwrap();
+        assert_eq!(adapter.id, 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn off_and_on_keeps_the_adapter() {
+        let slot = tokio::sync::Mutex::new(None::<Arc<FakeAdapter>>);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let first_calls = calls.clone();
+        let first = ensure_adapter(&slot, fake_running, move || {
+            first_calls.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Ok(Arc::new(FakeAdapter::new(1))))
+        })
+        .await
+        .unwrap();
+        // Turning off drops the engine's clone; the slot keeps its own.
+        drop(first);
+        let second_calls = calls.clone();
+        let second = ensure_adapter(&slot, fake_running, move || {
+            second_calls.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Ok(Arc::new(FakeAdapter::new(2))))
+        })
+        .await
+        .unwrap();
+        assert_eq!(second.id, 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quitting_during_a_warm_up_doesnt_hang() {
+        let slot = Arc::new(tokio::sync::Mutex::new(None::<Arc<FakeAdapter>>));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let gate_released = AtomicBool::new(false);
+        let warm = {
+            let slot = slot.clone();
+            let (entered, gate) = (entered.clone(), gate.clone());
+            tokio::spawn(async move {
+                ensure_adapter(&slot, fake_running, move || {
+                    let (entered, gate) = (entered.clone(), gate.clone());
+                    async move {
+                        entered.notify_one();
+                        gate.notified().await;
+                        Ok(Arc::new(FakeAdapter::new(1)))
+                    }
+                })
+                .await
+            })
+        };
+        entered.notified().await;
+
+        let releasing = {
+            let slot = slot.clone();
+            tokio::spawn(
+                async move { release_adapter_from(&slot, Duration::from_millis(200)).await },
+            )
+        };
+        releasing.await.unwrap();
+        assert!(
+            !gate_released.load(Ordering::SeqCst),
+            "quit waited for the warm-up"
+        );
+
+        gate.notify_one();
+        let _ = warm.await.unwrap();
+        release_adapter_from(&slot, Duration::from_secs(1)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replacement_waits_for_the_old_adapter_to_close() {
+        let dead = Arc::new(FakeAdapter {
+            id: 0,
+            running: AtomicBool::new(false),
+        });
+        let slot = Arc::new(tokio::sync::Mutex::new(Some(dead.clone())));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let replacing = {
+            let slot = slot.clone();
+            let calls = calls.clone();
+            tokio::spawn(async move {
+                ensure_adapter(&slot, fake_running, move || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(Ok(Arc::new(FakeAdapter::new(1))))
+                })
+                .await
+            })
+        };
+        yields(10).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "a second adapter opened while the old one was still alive"
+        );
+        drop(dead);
+        let adapter = replacing.await.unwrap().unwrap();
+        assert_eq!(adapter.id, 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
