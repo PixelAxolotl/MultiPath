@@ -78,7 +78,7 @@ describe("moved", () => {
 });
 
 describe("vpnLabel", () => {
-  it("words every state, with none blank", () => {
+  it("words every state but none, which is blank", () => {
     expect(vpnLabel(vpn("connecting"))).toBe("Connecting…");
     expect(vpnLabel(vpn("connected"))).toBe("Connected");
     expect(vpnLabel(vpn("failed"))).toBe("Not working");

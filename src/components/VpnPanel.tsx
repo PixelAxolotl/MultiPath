@@ -235,10 +235,9 @@ export function VpnPanel({
   );
 }
 
-/** The network a config is on, by id or by name; the raw value when neither matches. */
-function networkNameFor(links: LinkStatus[], value: string | null): string | null {
-  if (!value) return null;
-  return links.find((l) => l.id === value)?.name ?? links.find((l) => l.name === value)?.name ?? value;
+/** The name of the network a config is on, if any. */
+function networkNameFor(links: LinkStatus[], id: string | null): string | null {
+  return links.find((l) => l.id === id)?.name ?? null;
 }
 
 interface ConfigRowProps {
@@ -285,8 +284,7 @@ function ConfigRow({ config, networkName, index, total, busy, bindRef, onMove, o
     setConfirming(false);
   };
 
-  const on = config.network !== null;
-  const where = on ? `On ${networkName ?? config.network}` : "Spare";
+  const where = networkName ? `On ${networkName}` : "Spare";
 
   return (
     <div className="setting-row" onKeyDown={onKey}>
