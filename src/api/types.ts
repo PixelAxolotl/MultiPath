@@ -3,12 +3,23 @@
 export type LinkKind = "wifi" | "ethernet" | "phone" | "cellular" | "other";
 export type Health = "up" | "down" | "unknown";
 export type VpnMode = "lockdown" | "relaxed";
-export type VpnState = "none" | "ready" | "connecting" | "connected" | "failed" | "blocked" | "direct";
+export type VpnState = "none" | "connecting" | "connected" | "failed" | "blocked" | "direct";
 
 export interface VpnStatus {
   state: VpnState;
-  file: string | null;
+  config: string | null;
   reason: string | null;
+}
+
+export interface VpnConfig {
+  name: string;
+  network: string | null;
+}
+
+export interface VpnPool {
+  active: boolean;
+  configs: VpnConfig[];
+  networks: string[];
 }
 
 export interface LinkStatus {
@@ -65,6 +76,7 @@ export interface Status {
   todayBytes: number;
   links: LinkStatus[];
   settings: SettingsStatus;
+  vpn: VpnPool;
 }
 
 export interface Connection {

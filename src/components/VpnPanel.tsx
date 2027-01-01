@@ -1,28 +1,50 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { X } from "lucide-react";
-import type { LinkStatus, VpnMode } from "../api/types";
-import { vpnLabel, vpnLinks } from "../lib/vpn";
+import { ChevronDown, ChevronUp, X } from "lucide-react";
+import type { LinkStatus, Status, VpnConfig } from "../api/types";
+import { moved, vpnLabel, vpnNetworks } from "../lib/vpn";
 import { Section } from "./Section";
 
 interface Props {
-  links: LinkStatus[];
+  status: Status;
   /** Each network's colour, by id. */
   colors: Map<string, string>;
-  mode: VpnMode;
-  onModeChange: (mode: VpnMode) => Promise<unknown>;
-  onAttach: (id: string) => Promise<unknown>;
-  onDetach: (id: string) => Promise<unknown>;
+  onModeChange: (mode: Status["settings"]["vpnMode"]) => Promise<unknown>;
+  onAddConfigs: () => Promise<unknown>;
+  onRemoveConfig: (name: string) => Promise<unknown>;
+  onOrderConfigs: (names: string[]) => Promise<unknown>;
+  onOrderNetworks: (ids: string[]) => Promise<unknown>;
 }
 
-const MODES: { value: VpnMode; label: string }[] = [
+const MODES: { value: Status["settings"]["vpnMode"]; label: string }[] = [
   { value: "lockdown", label: "Lockdown" },
   { value: "relaxed", label: "Relaxed" },
 ];
 
-/** The VPN rows in Settings: the mode, then each network's config. */
-export function VpnPanel({ links, colors, mode, onModeChange, onAttach, onDetach }: Props) {
+/** Where focus belongs once the command that moved things finishes. */
+type FocusWant =
+  | { kind: "move"; list: "config" | "network"; key: string; dir: "up" | "down"; to: number }
+  | { kind: "remove"; index: number; name: string };
+
+/** The VPN section in Settings: the mode, the ranked configs, then the ranked networks. */
+export function VpnPanel({
+  status,
+  colors,
+  onModeChange,
+  onAddConfigs,
+  onRemoveConfig,
+  onOrderConfigs,
+  onOrderNetworks,
+}: Props) {
   const [busy, setBusy] = useState(false);
   const radios = useRef<(HTMLButtonElement | null)[]>([]);
+  const buttons = useRef(new Map<string, HTMLButtonElement>());
+  const wantFocus = useRef<FocusWant | null>(null);
+  const wantTries = useRef(0);
+  const addButton = useRef<HTMLButtonElement | null>(null);
+
+  const pool = status.vpn;
+  const mode = status.settings.vpnMode;
+  const networks = vpnNetworks(status);
 
   const run = async (command: () => Promise<unknown>) => {
     setBusy(true);
@@ -32,6 +54,46 @@ export function VpnPanel({ links, colors, mode, onModeChange, onAttach, onDetach
       setBusy(false);
     }
   };
+
+  const setWant = (want: FocusWant) => {
+    wantFocus.current = want;
+    wantTries.current = 0;
+  };
+
+  // A button disabled by the move it just made would drop focus to the page, so put it back.
+  // The new order may land a render after busy clears, so retry until it shows (or give up).
+  useEffect(() => {
+    const want = wantFocus.current;
+    if (!want || busy) return;
+    wantTries.current += 1;
+    let settled = false;
+    if (want.kind === "remove") {
+      settled = !pool.configs.some((c) => c.name === want.name);
+      if (pool.configs.length === 0) addButton.current?.focus();
+      else {
+        const at = Math.min(want.index, pool.configs.length - 1);
+        buttons.current.get(`config:${pool.configs[at].name}:remove`)?.focus();
+      }
+    } else {
+      const keys =
+        want.list === "config" ? pool.configs.map((c) => c.name) : networks.map((l) => l.id);
+      settled = keys.indexOf(want.key) === want.to || !keys.includes(want.key);
+      const other = want.dir === "up" ? "down" : "up";
+      const same = buttons.current.get(`${want.list}:${want.key}:${want.dir}`);
+      const swapped = buttons.current.get(`${want.list}:${want.key}:${other}`);
+      if (same && !same.disabled) same.focus();
+      else if (swapped && !swapped.disabled) swapped.focus();
+      else same?.focus();
+    }
+    if (settled || wantTries.current >= 2) wantFocus.current = null;
+  }, [busy, status, pool.configs, networks]);
+
+  const bindRef =
+    (key: string) =>
+    (el: HTMLButtonElement | null): void => {
+      if (el) buttons.current.set(key, el);
+      else buttons.current.delete(key);
+    };
 
   const choose = (index: number) => {
     if (busy) return;
@@ -50,6 +112,40 @@ export function VpnPanel({ links, colors, mode, onModeChange, onAttach, onDetach
       e.preventDefault();
       choose(current - 1);
     }
+  };
+
+  const add = () => {
+    if (busy) return;
+    void run(onAddConfigs);
+  };
+
+  const moveConfig = (index: number, by: -1 | 1) => {
+    if (busy) return;
+    setWant({
+      kind: "move",
+      list: "config",
+      key: pool.configs[index].name,
+      dir: by === -1 ? "up" : "down",
+      to: index + by,
+    });
+    void run(() => onOrderConfigs(moved(pool.configs.map((c) => c.name), index, by)));
+  };
+
+  const moveNetwork = (index: number, by: -1 | 1) => {
+    if (busy) return;
+    setWant({
+      kind: "move",
+      list: "network",
+      key: networks[index].id,
+      dir: by === -1 ? "up" : "down",
+      to: index + by,
+    });
+    void run(() => onOrderNetworks(moved(networks.map((l) => l.id), index, by)));
+  };
+
+  const removeConfig = (config: VpnConfig, index: number) => {
+    setWant({ kind: "remove", index, name: config.name });
+    return run(() => onRemoveConfig(config.name));
   };
 
   return (
@@ -81,34 +177,87 @@ export function VpnPanel({ links, colors, mode, onModeChange, onAttach, onDetach
         </span>
       </div>
 
-      {vpnLinks(links).map((link) => (
-        <VpnRow
-          key={link.id}
-          link={link}
-          color={colors.get(link.id) ?? "var(--text-3)"}
-          busy={busy}
-          onAttach={(id) => run(() => onAttach(id))}
-          onDetach={(id) => run(() => onDetach(id))}
-        />
-      ))}
+      <div className="section-head vpn-subhead">
+        <span className="section-title">Configs</span>
+        <button
+          type="button"
+          className="secondary-button"
+          ref={addButton}
+          aria-disabled={busy}
+          onClick={add}
+        >
+          Add…
+        </button>
+      </div>
+
+      {pool.configs.length === 0 ? (
+        <div className="setting-row">
+          <div className="setting-text">
+            <span className="setting-desc">Add WireGuard .conf files to use a VPN.</span>
+          </div>
+        </div>
+      ) : (
+        pool.configs.map((config, i) => (
+          <ConfigRow
+            key={config.name}
+            config={config}
+            networkName={networkNameFor(status.links, config.network)}
+            index={i}
+            total={pool.configs.length}
+            busy={busy}
+            bindRef={bindRef}
+            onMove={(by) => moveConfig(i, by)}
+            onRemove={() => removeConfig(config, i)}
+          />
+        ))
+      )}
+
+      {pool.configs.length > 0 && (
+        <>
+          <div className="section-head vpn-subhead">
+            <span className="section-title">Network priority</span>
+          </div>
+          {networks.map((link, i) => (
+            <NetworkPriorityRow
+              key={link.id}
+              link={link}
+              color={colors.get(link.id) ?? "var(--text-3)"}
+              index={i}
+              total={networks.length}
+              busy={busy}
+              bindRef={bindRef}
+              onMove={(by) => moveNetwork(i, by)}
+            />
+          ))}
+        </>
+      )}
     </Section>
   );
 }
 
-interface RowProps {
-  link: LinkStatus;
-  color: string;
-  busy: boolean;
-  onAttach: (id: string) => Promise<void>;
-  onDetach: (id: string) => Promise<void>;
+/** The network a config is on, by id or by name; the raw value when neither matches. */
+function networkNameFor(links: LinkStatus[], value: string | null): string | null {
+  if (!value) return null;
+  return links.find((l) => l.id === value)?.name ?? links.find((l) => l.name === value)?.name ?? value;
 }
 
-function VpnRow({ link, color, busy, onAttach, onDetach }: RowProps) {
+interface ConfigRowProps {
+  config: VpnConfig;
+  networkName: string | null;
+  index: number;
+  total: number;
+  busy: boolean;
+  bindRef: (key: string) => (el: HTMLButtonElement | null) => void;
+  onMove: (by: -1 | 1) => void;
+  onRemove: () => Promise<void>;
+}
+
+function ConfigRow({ config, networkName, index, total, busy, bindRef, onMove, onRemove }: ConfigRowProps) {
   const [confirming, setConfirming] = useState(false);
   const action = useRef<HTMLButtonElement | null>(null);
   const backToAction = useRef(false);
 
-  // Keep takes focus while confirming; answering puts it back on this row's button.
+  // Keep takes focus while confirming; answering puts it back on this row's remove button.
   useEffect(() => {
     if (!confirming && backToAction.current) {
       backToAction.current = false;
@@ -130,15 +279,114 @@ function VpnRow({ link, color, busy, onAttach, onDetach }: RowProps) {
   };
 
   const remove = async () => {
-    await onDetach(link.id);
+    if (busy) return;
+    await onRemove();
     backToAction.current = true;
     setConfirming(false);
   };
 
-  const failed = link.vpn.state === "failed";
+  const on = config.network !== null;
+  const where = on ? `On ${networkName ?? config.network}` : "Spare";
 
   return (
     <div className="setting-row" onKeyDown={onKey}>
+      <span className="vpn-num">{index + 1}</span>
+      <div className="setting-text">
+        <span className="setting-label vpn-name-text" title={config.name}>
+          {config.name}
+        </span>
+        {confirming && total === 1 ? (
+          <span className="setting-desc vpn-reason">
+            This is your last config. Traffic will connect without a VPN.
+          </span>
+        ) : (
+          <span className="setting-desc vpn-file" title={where}>
+            {where}
+          </span>
+        )}
+      </div>
+
+      {confirming ? (
+        <div className="vpn-actions">
+          <button
+            type="button"
+            className="primary-button small"
+            aria-disabled={busy}
+            onClick={() => void remove()}
+          >
+            Remove
+          </button>
+          <button
+            type="button"
+            className="secondary-button"
+            aria-disabled={busy}
+            autoFocus
+            onClick={() => {
+              if (!busy) close();
+            }}
+          >
+            Keep
+          </button>
+        </div>
+      ) : (
+        <div className="vpn-buttons">
+          <MoveButton
+            label={`Move ${config.name} up`}
+            disabled={index === 0}
+            busy={busy}
+            refCb={bindRef(`config:${config.name}:up`)}
+            onClick={() => onMove(-1)}
+          >
+            <ChevronUp size={16} />
+          </MoveButton>
+          <MoveButton
+            label={`Move ${config.name} down`}
+            disabled={index === total - 1}
+            busy={busy}
+            refCb={bindRef(`config:${config.name}:down`)}
+            onClick={() => onMove(1)}
+          >
+            <ChevronDown size={16} />
+          </MoveButton>
+          <button
+            type="button"
+            className="icon-button"
+            aria-label={`Remove ${config.name}`}
+            title={`Remove ${config.name}`}
+            aria-disabled={busy}
+            ref={(el) => {
+              action.current = el;
+              bindRef(`config:${config.name}:remove`)(el);
+            }}
+            onClick={() => {
+              if (!busy) setConfirming(true);
+            }}
+          >
+            <X size={16} />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface NetworkRowProps {
+  link: LinkStatus;
+  color: string;
+  index: number;
+  total: number;
+  busy: boolean;
+  bindRef: (key: string) => (el: HTMLButtonElement | null) => void;
+  onMove: (by: -1 | 1) => void;
+}
+
+function NetworkPriorityRow({ link, color, index, total, busy, bindRef, onMove }: NetworkRowProps) {
+  const label = vpnLabel(link.vpn);
+  const detail = [label, link.vpn.config].filter(Boolean).join(" · ");
+
+  return (
+    <div className="setting-row">
+      <span className="vpn-num">{index + 1}</span>
       <div className="setting-text">
         <span className="setting-label vpn-name">
           <span className="dot" style={{ background: color }} />
@@ -146,50 +394,67 @@ function VpnRow({ link, color, busy, onAttach, onDetach }: RowProps) {
             {link.name}
           </span>
         </span>
-        {failed && link.vpn.reason ? (
+        {!link.present ? (
+          <span className="setting-desc">Not connected</span>
+        ) : !link.enabled ? (
+          <span className="setting-desc">Off</span>
+        ) : link.vpn.state === "failed" && link.vpn.reason ? (
           <span className="setting-desc vpn-reason">{link.vpn.reason}</span>
-        ) : link.vpn.file ? (
-          <span className="setting-desc vpn-file" title={`${link.vpn.file} · ${vpnLabel(link.vpn)}`}>
-            {link.vpn.file} · {vpnLabel(link.vpn)}
+        ) : detail ? (
+          <span className="setting-desc vpn-file" title={detail}>
+            {detail}
           </span>
-        ) : (
-          <span className="setting-desc">{vpnLabel(link.vpn)}</span>
-        )}
+        ) : null}
       </div>
-
-      {confirming ? (
-        <div className="vpn-actions">
-          <button type="button" className="primary-button small" disabled={busy} onClick={() => void remove()}>
-            Remove
-          </button>
-          <button type="button" className="secondary-button" disabled={busy} autoFocus onClick={close}>
-            Keep
-          </button>
-        </div>
-      ) : link.vpn.file !== null || failed ? (
-        <button
-          type="button"
-          className="icon-button"
-          ref={action}
-          disabled={busy}
-          aria-label={`Remove VPN config from ${link.name}`}
-          title={`Remove VPN config from ${link.name}`}
-          onClick={() => setConfirming(true)}
+      <div className="vpn-buttons">
+        <MoveButton
+          label={`Move ${link.name} up`}
+          disabled={index === 0}
+          busy={busy}
+          refCb={bindRef(`network:${link.id}:up`)}
+          onClick={() => onMove(-1)}
         >
-          <X size={16} />
-        </button>
-      ) : (
-        <button
-          type="button"
-          className="secondary-button"
-          ref={action}
-          disabled={busy}
-          aria-label={`Add VPN config to ${link.name}`}
-          onClick={() => void onAttach(link.id)}
+          <ChevronUp size={16} />
+        </MoveButton>
+        <MoveButton
+          label={`Move ${link.name} down`}
+          disabled={index === total - 1}
+          busy={busy}
+          refCb={bindRef(`network:${link.id}:down`)}
+          onClick={() => onMove(1)}
         >
-          Add…
-        </button>
-      )}
+          <ChevronDown size={16} />
+        </MoveButton>
+      </div>
     </div>
+  );
+}
+
+interface MoveButtonProps {
+  label: string;
+  disabled: boolean;
+  busy: boolean;
+  refCb: (el: HTMLButtonElement | null) => void;
+  onClick: () => void;
+  children: React.ReactNode;
+}
+
+/** An up/down button: really disabled at the ends, only aria-disabled while a command runs. */
+function MoveButton({ label, disabled, busy, refCb, onClick, children }: MoveButtonProps) {
+  return (
+    <button
+      type="button"
+      className="icon-button"
+      aria-label={label}
+      title={label}
+      disabled={disabled}
+      aria-disabled={busy}
+      ref={refCb}
+      onClick={() => {
+        if (!busy) onClick();
+      }}
+    >
+      {children}
+    </button>
   );
 }

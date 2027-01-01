@@ -20,7 +20,7 @@ const wifi: LinkStatus = {
   txRate: 0,
   share: 0,
   connections: 0,
-  vpn: { state: "none", file: null, reason: null },
+  vpn: { state: "none", config: null, reason: null },
 };
 const phone: LinkStatus = { ...wifi, id: "2", name: "Phone", kind: "phone", isDefault: false };
 const cable: LinkStatus = { ...wifi, id: "3", name: "Ethernet", kind: "ethernet", isDefault: false, present: false };
@@ -40,6 +40,7 @@ const off: Status = {
   todayBytes: 0,
   links: [wifi, phone, cable],
   settings: { adaptive: true, sticky: false, captureIpv6: false, dns: [], startOnLogin: false, checkUpdates: false, hideUnavailable: false, vpnMode: "lockdown" },
+  vpn: { active: false, configs: [], networks: ["1", "2", "3"] },
 };
 const on: Status = { ...off, on: true, connections: 142, todayBytes: 3_400_000_000 };
 
@@ -55,8 +56,8 @@ describe("summary", () => {
   });
 
   it("leaves blocked and failed networks out of use", () => {
-    const blocked = { ...wifi, vpn: { state: "blocked" as const, file: null, reason: null } };
-    const failed = { ...phone, vpn: { state: "failed" as const, file: "phone.conf", reason: "No answer" } };
+    const blocked = { ...wifi, vpn: { state: "blocked" as const, config: null, reason: null } };
+    const failed = { ...phone, vpn: { state: "failed" as const, config: "phone", reason: "No answer" } };
     expect(inUse([blocked, failed, cable]).map((l) => l.id)).toEqual([]);
     expect(headerStatus({ ...on, links: [blocked, phone] }, null).text).toBe("On · using 1 network");
   });

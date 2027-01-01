@@ -17,9 +17,13 @@ export const setLinkWeight = (id: string, weight: number) =>
 
 export const setOption = (change: OptionChange) => invoke<Status>("set_option", { change });
 
-export const attachVpn = (id: string) => invoke<Status>("attach_vpn", { id });
+export const addVpnConfigs = () => invoke<Status>("add_vpn_configs");
 
-export const detachVpn = (id: string) => invoke<Status>("detach_vpn", { id });
+export const removeVpnConfig = (name: string) => invoke<Status>("remove_vpn_config", { name });
+
+export const orderVpnConfigs = (names: string[]) => invoke<Status>("order_vpn_configs", { names });
+
+export const orderVpnNetworks = (ids: string[]) => invoke<Status>("order_vpn_networks", { ids });
 
 export const listConnections = () => invoke<Connection[]>("list_connections");
 

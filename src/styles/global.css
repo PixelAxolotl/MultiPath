@@ -513,7 +513,7 @@ button.chip:hover {
   gap: 8px;
 }
 
-.primary-button:hover:not(:disabled) {
+.primary-button:hover:not(:disabled):not([aria-disabled="true"]) {
   background: #5fcaff;
 }
 
@@ -626,7 +626,7 @@ button.setting-row:hover {
   flex-shrink: 0;
 }
 
-.secondary-button:hover:not(:disabled) {
+.secondary-button:hover:not(:disabled):not([aria-disabled="true"]) {
   background: #ffffff1f;
 }
 
@@ -856,7 +856,28 @@ button.setting-row:hover {
   flex-shrink: 0;
 }
 
-.icon-button:disabled {
+.vpn-subhead {
+  margin-top: 10px;
+}
+
+.vpn-num {
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+  min-width: 14px;
+  text-align: right;
+}
+
+.vpn-buttons {
+  display: flex;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.icon-button:disabled,
+.icon-button[aria-disabled="true"],
+.secondary-button[aria-disabled="true"],
+.primary-button[aria-disabled="true"] {
   opacity: 0.5;
 }
 

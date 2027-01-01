@@ -1,6 +1,14 @@
 import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import { ChevronRight } from "lucide-react";
-import { attachVpn, detachVpn, errorText, setLinkWeight, setOption } from "../api/commands";
+import {
+  addVpnConfigs,
+  errorText,
+  orderVpnConfigs,
+  orderVpnNetworks,
+  removeVpnConfig,
+  setLinkWeight,
+  setOption,
+} from "../api/commands";
 import type { OptionChange, Status } from "../api/types";
 import { hidePopup } from "../api/window";
 import { SubHeader } from "../components/Header";
@@ -98,12 +106,13 @@ export function Settings({ status, onStatus, onBack, update }: Props) {
           <>
             <div className="divider" />
             <VpnPanel
-              links={status.links}
+              status={status}
               colors={colors}
-              mode={settings.vpnMode}
               onModeChange={(vpnMode) => vpnCommand(setOption({ vpnMode }))}
-              onAttach={(id) => vpnCommand(attachVpn(id))}
-              onDetach={(id) => vpnCommand(detachVpn(id))}
+              onAddConfigs={() => vpnCommand(addVpnConfigs())}
+              onRemoveConfig={(name) => vpnCommand(removeVpnConfig(name))}
+              onOrderConfigs={(names) => vpnCommand(orderVpnConfigs(names))}
+              onOrderNetworks={(ids) => vpnCommand(orderVpnNetworks(ids))}
             />
           </>
         )}

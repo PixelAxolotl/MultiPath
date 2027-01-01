@@ -1,14 +1,25 @@
 import type { LinkStatus, Status, VpnStatus } from "../api/types";
 
-/** Networks the VPN section lists: plugged in, or carrying a config. */
-export function vpnLinks(links: LinkStatus[]): LinkStatus[] {
-  return links.filter((l) => l.present || l.vpn.file !== null);
+/** The list with one item swapped past its neighbour; at either end, unchanged. */
+export function moved<T>(list: T[], index: number, by: -1 | 1): T[] {
+  const next = [...list];
+  const swap = index + by;
+  if (swap < 0 || swap >= next.length) return next;
+  [next[index], next[swap]] = [next[swap], next[index]];
+  return next;
+}
+
+/** The networks in the pool's order; ids with no known network are skipped. */
+export function vpnNetworks(status: Status): LinkStatus[] {
+  const byId = new Map(status.links.map((l) => [l.id, l]));
+  return status.vpn.networks.flatMap((id) => {
+    const link = byId.get(id);
+    return link ? [link] : [];
+  });
 }
 
 export function vpnLabel(vpn: VpnStatus): string {
   switch (vpn.state) {
-    case "ready":
-      return "Ready";
     case "connecting":
       return "Connecting…";
     case "connected":
@@ -20,18 +31,18 @@ export function vpnLabel(vpn: VpnStatus): string {
     case "direct":
       return "Not protected";
     default:
-      return "No config";
+      return "";
   }
 }
 
-/** VPN mode is on only while MultiPath is on, with at least one config attached. */
+/** VPN mode is on only while MultiPath is on, with the pool active. */
 export function vpnActive(status: Status): boolean {
-  return status.on && status.links.some((l) => l.vpn.file !== null);
+  return status.on && status.vpn.active;
 }
 
-/** Why no traffic can go anywhere, when a config is attached but no tunnel works. */
+/** Why no traffic can go anywhere, when the pool is active but no tunnel works. */
 export function vpnNotice(status: Status): string | null {
-  if (!status.on || !status.links.some((l) => l.vpn.file !== null)) return null;
+  if (!vpnActive(status)) return null;
   if (status.links.some((l) => l.vpn.state === "connecting" || l.vpn.state === "connected")) return null;
   return status.settings.vpnMode === "lockdown"
     ? "No VPN is working, so nothing can connect."

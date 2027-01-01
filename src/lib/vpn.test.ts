@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { LinkStatus, Status, VpnState, VpnStatus } from "../api/types";
-import { vpnActive, vpnLabel, vpnLinks, vpnNotice } from "./vpn";
+import { moved, vpnActive, vpnLabel, vpnNetworks, vpnNotice } from "./vpn";
 
-const vpn = (state: VpnState, file: string | null = "home.conf", reason: string | null = null): VpnStatus => ({
+const vpn = (state: VpnState, config: string | null = "home", reason: string | null = null): VpnStatus => ({
   state,
-  file,
+  config,
   reason,
 });
 
@@ -30,6 +30,7 @@ const link = (id: string, over: Partial<LinkStatus> = {}): LinkStatus => ({
   ...over,
 });
 
+// Active by default, so the notice has something to warn about.
 const status = (links: LinkStatus[], over: Partial<Status> = {}): Status => ({
   platform: "windows",
   version: "1.2.0",
@@ -54,44 +55,61 @@ const status = (links: LinkStatus[], over: Partial<Status> = {}): Status => ({
     hideUnavailable: false,
     vpnMode: "lockdown",
   },
+  vpn: { active: true, configs: [{ name: "home", network: links[0]?.id ?? null }], networks: links.map((l) => l.id) },
   ...over,
 });
 
+describe("moved", () => {
+  it("swaps an item with its neighbour", () => {
+    expect(moved(["a", "b", "c"], 1, -1)).toEqual(["b", "a", "c"]);
+    expect(moved(["a", "b", "c"], 1, 1)).toEqual(["a", "c", "b"]);
+  });
+
+  it("keeps the order at both ends", () => {
+    expect(moved(["a", "b", "c"], 0, -1)).toEqual(["a", "b", "c"]);
+    expect(moved(["a", "b", "c"], 2, 1)).toEqual(["a", "b", "c"]);
+  });
+
+  it("leaves the list it was given alone", () => {
+    const list = ["a", "b"];
+    moved(list, 0, 1);
+    expect(list).toEqual(["a", "b"]);
+  });
+});
+
 describe("vpnLabel", () => {
-  it("words every state", () => {
-    expect(vpnLabel(vpn("ready"))).toBe("Ready");
+  it("words every state, with none blank", () => {
     expect(vpnLabel(vpn("connecting"))).toBe("Connecting…");
     expect(vpnLabel(vpn("connected"))).toBe("Connected");
     expect(vpnLabel(vpn("failed"))).toBe("Not working");
     expect(vpnLabel(vpn("blocked"))).toBe("Blocked");
     expect(vpnLabel(vpn("direct"))).toBe("Not protected");
-    expect(vpnLabel(vpn("none", null))).toBe("No config");
+    expect(vpnLabel(vpn("none", null))).toBe("");
   });
 });
 
-describe("vpnLinks", () => {
-  it("keeps present networks and ones with a config, whichever is absent", () => {
-    const links = [
-      link("a"),
-      link("b", { present: false, vpn: vpn("ready") }),
-      link("c", { present: false, vpn: vpn("none", null) }),
-    ];
-    expect(vpnLinks(links).map((l) => l.id)).toEqual(["a", "b"]);
+describe("vpnNetworks", () => {
+  it("orders links by the pool list, skipping ids it doesn't know", () => {
+    const links = [link("a"), link("b"), link("c", { present: false })];
+    const s = status(links, {
+      vpn: { active: true, configs: [], networks: ["b", "ghost", "a", "c"] },
+    });
+    expect(vpnNetworks(s).map((l) => l.id)).toEqual(["b", "a", "c"]);
   });
 });
 
 describe("vpnActive", () => {
-  it("is true only while on, with a config attached", () => {
-    const withFile = [link("a", { vpn: vpn("connected") })];
-    const without = [link("a")];
-    expect(vpnActive(status(withFile))).toBe(true);
-    expect(vpnActive(status(withFile, { on: false }))).toBe(false);
-    expect(vpnActive(status(without))).toBe(false);
+  it("is the pool's active flag, only while on", () => {
+    expect(vpnActive(status([link("a")]))).toBe(true);
+    expect(vpnActive(status([link("a")], { on: false }))).toBe(false);
+    expect(
+      vpnActive(status([link("a")], { vpn: { active: false, configs: [], networks: ["a"] } })),
+    ).toBe(false);
   });
 });
 
 describe("vpnNotice", () => {
-  const failed = link("a", { vpn: vpn("failed", "home.conf", "No answer") });
+  const failed = link("a", { vpn: vpn("failed", "home", "No answer") });
   const relaxed = (links: LinkStatus[]) =>
     status(links, { settings: { ...status(links).settings, vpnMode: "relaxed" } });
 
@@ -102,7 +120,9 @@ describe("vpnNotice", () => {
 
   it("stays quiet otherwise", () => {
     expect(vpnNotice(status([failed], { on: false }))).toBeNull();
-    expect(vpnNotice(status([link("a")]))).toBeNull();
+    expect(
+      vpnNotice(status([failed], { vpn: { active: false, configs: [], networks: ["a"] } })),
+    ).toBeNull();
     expect(vpnNotice(status([link("a", { vpn: vpn("connected") })]))).toBeNull();
     expect(vpnNotice(status([link("a", { vpn: vpn("connecting") })]))).toBeNull();
   });
