@@ -101,6 +101,7 @@ pub struct SettingsStatus {
     pub start_on_login: bool,
     pub check_updates: bool,
     pub hide_unavailable: bool,
+    pub vpn_enabled: bool,
     pub vpn_mode: VpnMode,
 }
 
@@ -280,7 +281,7 @@ pub fn build(state: &AppState) -> Status {
         configs: pool_configs_order
             .iter()
             .map(|name| {
-                let network = if on {
+                let network = if on && settings.vpn_enabled {
                     all_links
                         .iter()
                         .find(|link| {
@@ -323,6 +324,7 @@ pub fn build(state: &AppState) -> Status {
             start_on_login: state.start_on_login.load(Ordering::Relaxed),
             check_updates: settings.check_updates,
             hide_unavailable: settings.hide_unavailable,
+            vpn_enabled: settings.vpn_enabled,
             vpn_mode: settings.vpn_mode,
         },
         vpn,
@@ -427,6 +429,23 @@ mod tests {
             if_index: 42,
             ipv4: std::net::Ipv4Addr::new(10, 9, 0, 2),
         }
+    }
+
+    #[test]
+    fn settings_status_lists_the_vpn_switch() {
+        let status = SettingsStatus {
+            adaptive: true,
+            sticky: false,
+            capture_ipv6: false,
+            dns: Vec::new(),
+            start_on_login: false,
+            check_updates: false,
+            hide_unavailable: false,
+            vpn_enabled: false,
+            vpn_mode: VpnMode::Lockdown,
+        };
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(json.contains(r#""vpnEnabled":false"#), "{json}");
     }
 
     fn expect(state: &'static str, config: Option<&str>, reason: Option<&str>) -> VpnStatus {

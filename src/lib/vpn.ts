@@ -9,6 +9,30 @@ export function moved<T>(list: T[], index: number, by: -1 | 1): T[] {
   return next;
 }
 
+export function vpnSwitchText(enabled: boolean): string {
+  return enabled
+    ? "Send traffic through your WireGuard configs."
+    : "Off. Networks connect directly and show your real address.";
+}
+
+/** What sits under a config's name: On/Spare, the last-config warning, or nothing while off. */
+export function vpnConfigDetail(
+  enabled: boolean,
+  confirming: boolean,
+  total: number,
+  networkName: string | null,
+): string | null {
+  if (!enabled) return null;
+  if (confirming && total === 1) {
+    return "This is your last config. Traffic will connect without a VPN.";
+  }
+  return networkName ? `On ${networkName}` : "Spare";
+}
+
+export function vpnPriorityVisible(enabled: boolean, configCount: number): boolean {
+  return enabled && configCount > 0;
+}
+
 /** The networks in the pool's order; ids with no known network are skipped. */
 export function vpnNetworks(status: Status): LinkStatus[] {
   const byId = new Map(status.links.map((l) => [l.id, l]));

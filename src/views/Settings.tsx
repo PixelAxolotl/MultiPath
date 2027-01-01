@@ -108,6 +108,7 @@ export function Settings({ status, onStatus, onBack, update }: Props) {
             <VpnPanel
               status={status}
               colors={colors}
+              onVpnEnabledChange={(vpnEnabled) => vpnCommand(setOption({ vpnEnabled }))}
               onModeChange={(vpnMode) => vpnCommand(setOption({ vpnMode }))}
               onAddConfigs={() => vpnCommand(addVpnConfigs())}
               onRemoveConfig={(name) => vpnCommand(removeVpnConfig(name))}

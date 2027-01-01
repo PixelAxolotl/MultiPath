@@ -98,6 +98,7 @@ pub struct OptionChange {
     pub start_on_login: Option<bool>,
     pub check_updates: Option<bool>,
     pub hide_unavailable: Option<bool>,
+    pub vpn_enabled: Option<bool>,
     pub vpn_mode: Option<VpnMode>,
 }
 
@@ -143,18 +144,22 @@ pub async fn set_option(app: AppHandle, change: OptionChange) -> Result<Status, 
         if let Some(hide_unavailable) = change.hide_unavailable {
             s.hide_unavailable = hide_unavailable;
         }
+        if let Some(vpn_enabled) = change.vpn_enabled {
+            s.vpn_enabled = vpn_enabled;
+        }
         if let Some(vpn_mode) = change.vpn_mode {
             s.vpn_mode = vpn_mode;
         }
     });
     let after = state.settings();
-    // The adapter's DNS servers and the VPN mode are read when the engine starts.
+    // The adapter's DNS servers and the VPN setting are read when the engine starts.
+    let vpn_changed = before.vpn_enabled != after.vpn_enabled || before.vpn_mode != after.vpn_mode;
     if before.dns != after.dns {
         if let Err(err) = state.restart().await {
             ticker::publish(&app);
             return Err(err);
         }
-    } else if before.vpn_mode != after.vpn_mode {
+    } else if vpn_changed {
         apply_vpn(&app, &state).await?;
     }
     Ok(current(&app))
@@ -458,6 +463,8 @@ mod tests {
         assert_eq!(change.hide_unavailable, Some(true));
         let change: OptionChange = serde_json::from_str(r#"{"vpnMode":"relaxed"}"#).unwrap();
         assert_eq!(change.vpn_mode, Some(VpnMode::Relaxed));
+        let change: OptionChange = serde_json::from_str(r#"{"vpnEnabled":false}"#).unwrap();
+        assert_eq!(change.vpn_enabled, Some(false));
     }
 
     #[cfg(windows)]

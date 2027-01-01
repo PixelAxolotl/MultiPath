@@ -1,13 +1,22 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { ChevronDown, ChevronUp, X } from "lucide-react";
 import type { LinkStatus, Status, VpnConfig } from "../api/types";
-import { moved, vpnLabel, vpnNetworks } from "../lib/vpn";
+import {
+  moved,
+  vpnConfigDetail,
+  vpnLabel,
+  vpnNetworks,
+  vpnPriorityVisible,
+  vpnSwitchText,
+} from "../lib/vpn";
 import { Section } from "./Section";
+import { Toggle } from "./Toggle";
 
 interface Props {
   status: Status;
   /** Each network's colour, by id. */
   colors: Map<string, string>;
+  onVpnEnabledChange: (enabled: boolean) => Promise<unknown>;
   onModeChange: (mode: Status["settings"]["vpnMode"]) => Promise<unknown>;
   onAddConfigs: () => Promise<unknown>;
   onRemoveConfig: (name: string) => Promise<unknown>;
@@ -29,6 +38,7 @@ type FocusWant =
 export function VpnPanel({
   status,
   colors,
+  onVpnEnabledChange,
   onModeChange,
   onAddConfigs,
   onRemoveConfig,
@@ -43,6 +53,7 @@ export function VpnPanel({
   const addButton = useRef<HTMLButtonElement | null>(null);
 
   const pool = status.vpn;
+  const vpnEnabled = status.settings.vpnEnabled;
   const mode = status.settings.vpnMode;
   const networks = vpnNetworks(status);
 
@@ -150,32 +161,50 @@ export function VpnPanel({
 
   return (
     <Section title="VPN">
-      <div className="setting-row stacked" aria-busy={busy}>
-        <div className="vpn-segmented" role="radiogroup" aria-label="VPN mode" onKeyDown={onModeKey}>
-          {MODES.map((m, i) => (
-            <button
-              key={m.value}
-              type="button"
-              role="radio"
-              aria-checked={mode === m.value}
-              tabIndex={mode === m.value ? 0 : -1}
-              // Not `disabled`, which would drop keyboard focus while the mode changes.
-              aria-disabled={busy}
-              ref={(el) => {
-                radios.current[i] = el;
-              }}
-              onClick={() => choose(i)}
-            >
-              {m.label}
-            </button>
-          ))}
+      <div className="setting-row">
+        <div className="setting-text">
+          <span className="setting-label">Use VPN</span>
+          <span className="setting-desc">{vpnSwitchText(vpnEnabled)}</span>
         </div>
-        <span className="setting-desc">
-          {mode === "lockdown"
-            ? "Networks without a working VPN are blocked."
-            : "Networks without a config connect normally and show your real address."}
-        </span>
+        <Toggle
+          on={vpnEnabled}
+          label="Use VPN"
+          ariaDisabled={busy}
+          onChange={(on) => {
+            if (busy) return;
+            void run(() => onVpnEnabledChange(on));
+          }}
+        />
       </div>
+
+      {vpnEnabled && (
+        <div className="setting-row stacked" aria-busy={busy}>
+          <div className="vpn-segmented" role="radiogroup" aria-label="VPN mode" onKeyDown={onModeKey}>
+            {MODES.map((m, i) => (
+              <button
+                key={m.value}
+                type="button"
+                role="radio"
+                aria-checked={mode === m.value}
+                tabIndex={mode === m.value ? 0 : -1}
+                // Not `disabled`, which would drop keyboard focus while the mode changes.
+                aria-disabled={busy}
+                ref={(el) => {
+                  radios.current[i] = el;
+                }}
+                onClick={() => choose(i)}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
+          <span className="setting-desc">
+            {mode === "lockdown"
+              ? "Networks without a working VPN are blocked."
+              : "Networks without a config connect normally and show your real address."}
+          </span>
+        </div>
+      )}
 
       <div className="section-head vpn-subhead">
         <span className="section-title">Configs</span>
@@ -201,6 +230,7 @@ export function VpnPanel({
           <ConfigRow
             key={config.name}
             config={config}
+            vpnEnabled={vpnEnabled}
             networkName={networkNameFor(status.links, config.network)}
             index={i}
             total={pool.configs.length}
@@ -212,7 +242,7 @@ export function VpnPanel({
         ))
       )}
 
-      {pool.configs.length > 0 && (
+      {vpnPriorityVisible(vpnEnabled, pool.configs.length) && (
         <>
           <div className="section-head vpn-subhead">
             <span className="section-title">Network priority</span>
@@ -242,6 +272,7 @@ function networkNameFor(links: LinkStatus[], id: string | null): string | null {
 
 interface ConfigRowProps {
   config: VpnConfig;
+  vpnEnabled: boolean;
   networkName: string | null;
   index: number;
   total: number;
@@ -251,7 +282,17 @@ interface ConfigRowProps {
   onRemove: () => Promise<void>;
 }
 
-function ConfigRow({ config, networkName, index, total, busy, bindRef, onMove, onRemove }: ConfigRowProps) {
+function ConfigRow({
+  config,
+  vpnEnabled,
+  networkName,
+  index,
+  total,
+  busy,
+  bindRef,
+  onMove,
+  onRemove,
+}: ConfigRowProps) {
   const [confirming, setConfirming] = useState(false);
   const action = useRef<HTMLButtonElement | null>(null);
   const backToAction = useRef(false);
@@ -284,7 +325,7 @@ function ConfigRow({ config, networkName, index, total, busy, bindRef, onMove, o
     setConfirming(false);
   };
 
-  const where = networkName ? `On ${networkName}` : "Spare";
+  const detail = vpnConfigDetail(vpnEnabled, confirming, total, networkName);
 
   return (
     <div className="setting-row" onKeyDown={onKey}>
@@ -293,15 +334,14 @@ function ConfigRow({ config, networkName, index, total, busy, bindRef, onMove, o
         <span className="setting-label vpn-name-text" title={config.name}>
           {config.name}
         </span>
-        {confirming && total === 1 ? (
-          <span className="setting-desc vpn-reason">
-            This is your last config. Traffic will connect without a VPN.
-          </span>
-        ) : (
-          <span className="setting-desc vpn-file" title={where}>
-            {where}
-          </span>
-        )}
+        {detail &&
+          (confirming && total === 1 ? (
+            <span className="setting-desc vpn-reason">{detail}</span>
+          ) : (
+            <span className="setting-desc vpn-file" title={detail}>
+              {detail}
+            </span>
+          ))}
       </div>
 
       {confirming ? (

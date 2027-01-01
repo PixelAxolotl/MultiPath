@@ -55,6 +55,7 @@ export interface SettingsStatus {
   checkUpdates: boolean;
   /** Leave unplugged and unconnected networks out of the list. */
   hideUnavailable: boolean;
+  vpnEnabled: boolean;
   vpnMode: VpnMode;
 }
 
@@ -103,5 +104,6 @@ export interface OptionChange {
   startOnLogin?: boolean;
   checkUpdates?: boolean;
   hideUnavailable?: boolean;
+  vpnEnabled?: boolean;
   vpnMode?: VpnMode;
 }

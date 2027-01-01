@@ -237,15 +237,16 @@ button.chip:hover {
   transform: translateX(20px);
 }
 
-.toggle:hover:not(:disabled) .knob {
+.toggle:hover:not(:disabled):not([aria-disabled="true"]) .knob {
   transform: scale(1.15);
 }
 
-.toggle.on:hover:not(:disabled) .knob {
+.toggle.on:hover:not(:disabled):not([aria-disabled="true"]) .knob {
   transform: translateX(20px) scale(1.15);
 }
 
-.toggle:disabled {
+.toggle:disabled,
+.toggle[aria-disabled="true"] {
   opacity: 0.5;
 }
 

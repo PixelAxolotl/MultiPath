@@ -2,6 +2,8 @@
 //! settings, and the engine while it runs.
 
 use std::collections::HashMap;
+#[cfg(windows)]
+use std::io;
 use std::path::PathBuf;
 #[cfg(windows)]
 use std::sync::atomic::AtomicU64;
@@ -142,22 +144,28 @@ impl AppState {
     }
 
     #[cfg(windows)]
-    async fn read_vpn_configs(&self) -> Result<Vec<PoolConfig>, String> {
+    async fn read_vpn_configs(&self) -> io::Result<Vec<PoolConfig>> {
         let dir = self.vpn_dir.clone();
         tokio::task::spawn_blocking(move || pool_configs(&dir))
             .await
-            .map_err(|err| err.to_string())?
-            .map_err(|err| err.to_string())
+            .map_err(|err| io::Error::other(err.to_string()))?
     }
 
     #[cfg(windows)]
-    fn make_vpn_config(&self, configs: Vec<PoolConfig>) -> VpnConfig {
-        // Read together: a new count with the old order would hide the reorder
-        // from the VPN manager.
+    async fn wanted_vpn_config(&self) -> Result<VpnConfig, String> {
+        let folder = self.read_vpn_configs().await;
+        self.make_vpn_config(folder)
+    }
+
+    #[cfg(windows)]
+    fn make_vpn_config(&self, folder: io::Result<Vec<PoolConfig>>) -> Result<VpnConfig, String> {
+        // Read together, after the folder read: a new count with the old order
+        // would hide the reorder from the VPN manager.
         let (settings, reorders) = {
             let settings = self.settings.lock().unwrap();
             (settings.clone(), self.vpn_reorders.load(Ordering::Relaxed))
         };
+        let configs = wanted_vpn_configs(settings.vpn_enabled, folder)?;
         let folder_names: Vec<String> = configs.iter().map(|config| config.name.clone()).collect();
         let order = ordered(&settings.vpn_configs, &folder_names);
         let mut by_name: HashMap<String, PoolConfig> = configs
@@ -174,12 +182,12 @@ impl AppState {
             .iter()
             .map(|link| link.id.clone())
             .collect();
-        VpnConfig {
+        Ok(VpnConfig {
             configs: ordered_configs,
             networks: ordered(&settings.vpn_networks, &all_ids),
             relaxed: settings.vpn_mode == VpnMode::Relaxed,
             reorders,
-        }
+        })
     }
 
     /// Applies VPN list or mode changes to a running engine.
@@ -200,11 +208,10 @@ impl AppState {
         if !self.is_on() {
             return Ok(());
         }
-        let configs = self
-            .read_vpn_configs()
+        let config = self
+            .wanted_vpn_config()
             .await
             .map_err(|err| format!("Couldn't read VPN configs: {err}"))?;
-        let config = self.make_vpn_config(configs);
         let want_vpn = !config.configs.is_empty();
         let have_vpn = self.links.dns_needs_tunnel();
         if want_vpn != have_vpn {
@@ -232,8 +239,8 @@ impl AppState {
         self.busy.store(true, Ordering::Relaxed);
         let settings = self.settings();
         #[cfg(windows)]
-        let vpn = match self.read_vpn_configs().await {
-            Ok(configs) => Some(self.make_vpn_config(configs)),
+        let vpn = match self.wanted_vpn_config().await {
+            Ok(config) => Some(config),
             Err(err) => {
                 self.busy.store(false, Ordering::Relaxed);
                 log::error!("could not read VPN configs: {err}");
@@ -317,5 +324,55 @@ impl AppState {
             *self.error.lock().unwrap() = Some("MultiPath stopped unexpectedly".into());
         }
         stalled
+    }
+}
+
+/// VPN mode wants configs only when the switch is on, and an unreadable folder
+/// is then an error rather than a silent start without VPN.
+#[cfg(windows)]
+fn wanted_vpn_configs(
+    enabled: bool,
+    folder: io::Result<Vec<PoolConfig>>,
+) -> Result<Vec<PoolConfig>, String> {
+    if !enabled {
+        return Ok(Vec::new());
+    }
+    folder.map_err(|err| err.to_string())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::io;
+    use std::path::PathBuf;
+
+    fn config(name: &str) -> PoolConfig {
+        PoolConfig {
+            name: name.into(),
+            path: PathBuf::from(format!("{name}.conf")),
+            modified: None,
+        }
+    }
+
+    #[test]
+    fn vpn_is_wanted_only_when_enabled_and_configs_exist() {
+        assert!(wanted_vpn_configs(true, Ok(Vec::new())).unwrap().is_empty());
+        assert_eq!(
+            wanted_vpn_configs(true, Ok(vec![config("home")])).unwrap(),
+            [config("home")]
+        );
+        assert!(wanted_vpn_configs(false, Ok(vec![config("home")]))
+            .unwrap()
+            .is_empty());
+        assert!(wanted_vpn_configs(false, Ok(Vec::new()))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn unreadable_folder_is_an_error_only_when_the_switch_is_on() {
+        let denied = || io::Error::new(io::ErrorKind::PermissionDenied, "no access");
+        assert!(wanted_vpn_configs(true, Err(denied())).is_err());
+        assert!(wanted_vpn_configs(false, Err(denied())).unwrap().is_empty());
     }
 }

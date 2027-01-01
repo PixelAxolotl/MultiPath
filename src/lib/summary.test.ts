@@ -39,7 +39,7 @@ const off: Status = {
   connections: 0,
   todayBytes: 0,
   links: [wifi, phone, cable],
-  settings: { adaptive: true, sticky: false, captureIpv6: false, dns: [], startOnLogin: false, checkUpdates: false, hideUnavailable: false, vpnMode: "lockdown" },
+  settings: { adaptive: true, sticky: false, captureIpv6: false, dns: [], startOnLogin: false, checkUpdates: false, hideUnavailable: false, vpnMode: "lockdown", vpnEnabled: true },
   vpn: { active: false, configs: [], networks: ["1", "2", "3"] },
 };
 const on: Status = { ...off, on: true, connections: 142, todayBytes: 3_400_000_000 };

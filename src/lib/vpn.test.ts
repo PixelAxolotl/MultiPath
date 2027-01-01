@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
 import type { LinkStatus, Status, VpnState, VpnStatus } from "../api/types";
-import { moved, vpnActive, vpnLabel, vpnNetworks, vpnNotice } from "./vpn";
+import {
+  moved,
+  vpnActive,
+  vpnConfigDetail,
+  vpnLabel,
+  vpnNetworks,
+  vpnNotice,
+  vpnPriorityVisible,
+  vpnSwitchText,
+} from "./vpn";
 
 const vpn = (state: VpnState, config: string | null = "home", reason: string | null = null): VpnStatus => ({
   state,
@@ -54,6 +63,7 @@ const status = (links: LinkStatus[], over: Partial<Status> = {}): Status => ({
     checkUpdates: false,
     hideUnavailable: false,
     vpnMode: "lockdown",
+    vpnEnabled: true,
   },
   vpn: { active: true, configs: [{ name: "home", network: links[0]?.id ?? null }], networks: links.map((l) => l.id) },
   ...over,
@@ -74,6 +84,38 @@ describe("moved", () => {
     const list = ["a", "b"];
     moved(list, 0, 1);
     expect(list).toEqual(["a", "b"]);
+  });
+});
+
+describe("vpnSwitchText", () => {
+  it("explains the switch in both positions", () => {
+    expect(vpnSwitchText(true)).toBe("Send traffic through your WireGuard configs.");
+    expect(vpnSwitchText(false)).toBe("Off. Networks connect directly and show your real address.");
+  });
+});
+
+describe("vpnConfigDetail", () => {
+  it("shows On or Spare only while the switch is on", () => {
+    expect(vpnConfigDetail(true, false, 2, "Wi-Fi")).toBe("On Wi-Fi");
+    expect(vpnConfigDetail(true, false, 2, null)).toBe("Spare");
+    expect(vpnConfigDetail(false, false, 2, "Wi-Fi")).toBeNull();
+    expect(vpnConfigDetail(false, false, 2, null)).toBeNull();
+  });
+
+  it("warns about the last config only while on", () => {
+    expect(vpnConfigDetail(true, true, 1, null)).toBe(
+      "This is your last config. Traffic will connect without a VPN.",
+    );
+    expect(vpnConfigDetail(false, true, 1, null)).toBeNull();
+    expect(vpnConfigDetail(true, true, 2, "Wi-Fi")).toBe("On Wi-Fi");
+  });
+});
+
+describe("vpnPriorityVisible", () => {
+  it("hides network priority while off or with no configs", () => {
+    expect(vpnPriorityVisible(true, 1)).toBe(true);
+    expect(vpnPriorityVisible(true, 0)).toBe(false);
+    expect(vpnPriorityVisible(false, 2)).toBe(false);
   });
 });
 

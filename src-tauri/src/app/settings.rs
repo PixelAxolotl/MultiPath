@@ -55,6 +55,8 @@ pub struct Settings {
     /// Leave networks that aren't there (unplugged, not connected) out of the
     /// popup's list.
     pub hide_unavailable: bool,
+    /// Turn the VPN feature on or off without removing configs.
+    pub vpn_enabled: bool,
     /// What networks without a VPN config do while VPN mode is on.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub vpn_mode: VpnMode,
@@ -76,6 +78,7 @@ impl Default for Settings {
             dns: vec!["8.8.8.8".parse().unwrap(), "1.1.1.1".parse().unwrap()],
             check_updates: false,
             hide_unavailable: false,
+            vpn_enabled: true,
             vpn_mode: VpnMode::default(),
             vpn_configs: Vec::new(),
             vpn_networks: Vec::new(),
@@ -170,6 +173,15 @@ mod tests {
         assert!(old.vpn_networks.is_empty());
         let default = Settings::default();
         assert!(default.vpn_configs.is_empty() && default.vpn_networks.is_empty());
+    }
+
+    #[test]
+    fn vpn_is_enabled_unless_switched_off() {
+        let old: Settings = serde_json::from_str(r#"{"on":false}"#).unwrap();
+        assert!(old.vpn_enabled);
+        assert!(Settings::default().vpn_enabled);
+        let off: Settings = serde_json::from_str(r#"{"vpnEnabled":false}"#).unwrap();
+        assert!(!off.vpn_enabled);
     }
 
     #[test]
