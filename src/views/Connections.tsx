@@ -1,9 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { listConnections } from "../api/commands";
 import type { Connection, Status } from "../api/types";
 import { hidePopup } from "../api/window";
 import { SubHeader } from "../components/Header";
-import { formatRate, networkColors } from "../lib/format";
+import { Rate } from "../components/Rate";
+import { networkColors } from "../lib/format";
 
 const POLL_MS = 1000;
 
@@ -82,7 +83,7 @@ function appName(c: Connection): string {
   return c.app ?? (c.proto === "udp" ? "UDP" : "Unknown app");
 }
 
-function rate(c: Connection): string {
+function rate(c: Connection): ReactNode {
   const total = c.rxRate + c.txRate;
-  return total > 0 ? formatRate(total) : "—";
+  return total > 0 ? <Rate value={total} /> : "—";
 }

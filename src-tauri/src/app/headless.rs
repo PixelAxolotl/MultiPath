@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use super::state::AppState;
 use super::status;
-use super::ticker::Ticks;
+use super::ticker::{every_second, Ticks};
 use crate::net::health;
 use crate::{engine, sys};
 
@@ -74,7 +74,7 @@ async fn serve(config_dir: PathBuf) -> i32 {
         return 1;
     }
 
-    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    let mut interval = every_second();
     let mut ticks = Ticks::new(&state);
     let shutdown = shutdown_requested();
     tokio::pin!(shutdown);

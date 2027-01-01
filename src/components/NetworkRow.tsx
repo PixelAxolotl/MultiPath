@@ -1,6 +1,8 @@
+import type { ReactNode } from "react";
 import type { LinkStatus } from "../api/types";
-import { formatRate, networkMeta } from "../lib/format";
+import { networkMeta } from "../lib/format";
 import { NetIcon } from "./NetIcon";
+import { Rate } from "./Rate";
 import { Toggle } from "./Toggle";
 
 interface Props {
@@ -13,13 +15,13 @@ interface Props {
 
 export function NetworkRow({ link, color, live, onEnabled }: Props) {
   const showTraffic = live && link.present && link.enabled;
-  let value: string;
+  let value: ReactNode;
   let detail: string;
   if (!link.present) {
     value = "—";
     detail = "Not available";
   } else if (showTraffic) {
-    value = formatRate(link.rxRate);
+    value = <Rate value={link.rxRate} />;
     detail = `${link.share}% · ${link.connections} conn`;
   } else if (live) {
     value = "—";

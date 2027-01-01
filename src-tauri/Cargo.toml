@@ -47,3 +47,5 @@ libc = "0.2"
 # What the updater plugin verifies downloads with, to check release assets the same way.
 base64 = "0.22"
 minisign-verify = "0.3"
+# A paused clock, to test what happens after a sleep.
+tokio = { version = "1", features = ["test-util"] }
