@@ -357,16 +357,18 @@ async fn order_vpn_configs_impl(app: &AppHandle, names: Vec<String>) -> Result<S
 #[cfg(windows)]
 async fn order_vpn_networks_impl(app: &AppHandle, ids: Vec<String>) -> Result<Status, String> {
     let state = app.state::<AppState>();
-    let all_ids: Vec<String> = state
+    let links: Vec<(String, bool)> = state
         .links
         .all()
         .iter()
-        .map(|link| link.id.clone())
+        .map(|link| (link.id.clone(), link.info().present))
         .collect();
+    let all_ids: Vec<String> = links.iter().map(|(id, _)| id.clone()).collect();
     let requested = ids;
     let changed = state.update_settings_if(|s| {
         let existing = crate::engine::ordered(&s.vpn_networks, &all_ids);
-        let next = crate::engine::ordered(&requested, &existing);
+        // The popup sends only the visible ids; hidden ones stay behind them.
+        let next = s.vpn_networks_reordered(&requested, &links);
         if next == existing {
             return false;
         }
@@ -378,6 +380,21 @@ async fn order_vpn_networks_impl(app: &AppHandle, ids: Vec<String>) -> Result<St
         return Ok(current(app));
     }
     apply_vpn(app, &state).await?;
+    Ok(current(app))
+}
+
+#[cfg(windows)]
+async fn hide_vpn_network_impl(app: &AppHandle, id: String) -> Result<Status, String> {
+    let state = app.state::<AppState>();
+    let links: Vec<(String, bool)> = state
+        .links
+        .all()
+        .iter()
+        .map(|link| (link.id.clone(), link.info().present))
+        .collect();
+    // An absent network has no tunnel, so this never touches the engine.
+    state.settings().hide_vpn_network(&id, &links)?;
+    state.update_settings_if(|s| s.hide_vpn_network(&id, &links).is_ok());
     Ok(current(app))
 }
 
@@ -429,6 +446,19 @@ pub async fn order_vpn_networks(app: AppHandle, ids: Vec<String>) -> Result<Stat
     #[cfg(not(windows))]
     {
         let _ = (app, ids);
+        Err("VPN configs work only on Windows".into())
+    }
+}
+
+#[tauri::command]
+pub async fn hide_vpn_network(app: AppHandle, id: String) -> Result<Status, String> {
+    #[cfg(windows)]
+    {
+        hide_vpn_network_impl(&app, id).await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, id);
         Err("VPN configs work only on Windows".into())
     }
 }

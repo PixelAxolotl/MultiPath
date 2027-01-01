@@ -112,10 +112,11 @@ describe("vpnConfigDetail", () => {
 });
 
 describe("vpnPriorityVisible", () => {
-  it("hides network priority while off or with no configs", () => {
-    expect(vpnPriorityVisible(true, 1)).toBe(true);
-    expect(vpnPriorityVisible(true, 0)).toBe(false);
-    expect(vpnPriorityVisible(false, 2)).toBe(false);
+  it("hides network priority while off, with no configs, or with no networks to show", () => {
+    expect(vpnPriorityVisible(true, 1, 1)).toBe(true);
+    expect(vpnPriorityVisible(true, 1, 0)).toBe(false);
+    expect(vpnPriorityVisible(true, 0, 1)).toBe(false);
+    expect(vpnPriorityVisible(false, 2, 1)).toBe(false);
   });
 });
 

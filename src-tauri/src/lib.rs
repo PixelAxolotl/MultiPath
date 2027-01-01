@@ -74,6 +74,7 @@ pub fn run() {
             commands::remove_vpn_config,
             commands::order_vpn_configs,
             commands::order_vpn_networks,
+            commands::hide_vpn_network,
             commands::list_connections,
             commands::prepare_update_install,
         ])

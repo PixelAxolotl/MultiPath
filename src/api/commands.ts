@@ -25,6 +25,8 @@ export const orderVpnConfigs = (names: string[]) => invoke<Status>("order_vpn_co
 
 export const orderVpnNetworks = (ids: string[]) => invoke<Status>("order_vpn_networks", { ids });
 
+export const hideVpnNetwork = (id: string) => invoke<Status>("hide_vpn_network", { id });
+
 export const listConnections = () => invoke<Connection[]>("list_connections");
 
 /** Stops the engine before an update installs where the installer won't let MultiPath exit normally. */

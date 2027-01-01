@@ -22,6 +22,7 @@ interface Props {
   onRemoveConfig: (name: string) => Promise<unknown>;
   onOrderConfigs: (names: string[]) => Promise<unknown>;
   onOrderNetworks: (ids: string[]) => Promise<unknown>;
+  onHideNetwork: (id: string) => Promise<unknown>;
 }
 
 const MODES: { value: Status["settings"]["vpnMode"]; label: string }[] = [
@@ -32,7 +33,8 @@ const MODES: { value: Status["settings"]["vpnMode"]; label: string }[] = [
 /** Where focus belongs once the command that moved things finishes. */
 type FocusWant =
   | { kind: "move"; list: "config" | "network"; key: string; dir: "up" | "down"; to: number }
-  | { kind: "remove"; index: number; name: string };
+  | { kind: "remove"; index: number; name: string }
+  | { kind: "removeNetwork"; index: number; id: string };
 
 /** The VPN section in Settings: the mode, the ranked configs, then the ranked networks. */
 export function VpnPanel({
@@ -44,6 +46,7 @@ export function VpnPanel({
   onRemoveConfig,
   onOrderConfigs,
   onOrderNetworks,
+  onHideNetwork,
 }: Props) {
   const [busy, setBusy] = useState(false);
   const radios = useRef<(HTMLButtonElement | null)[]>([]);
@@ -84,6 +87,21 @@ export function VpnPanel({
       else {
         const at = Math.min(want.index, pool.configs.length - 1);
         buttons.current.get(`config:${pool.configs[at].name}:remove`)?.focus();
+      }
+    } else if (want.kind === "removeNetwork") {
+      settled = !networks.some((l) => l.id === want.id);
+      if (networks.length === 0) addButton.current?.focus();
+      else {
+        const at = Math.min(want.index, networks.length - 1);
+        const target = networks[at];
+        const remove = buttons.current.get(`network:${target.id}:remove`);
+        if (remove) remove.focus();
+        else {
+          const up = buttons.current.get(`network:${target.id}:up`);
+          const down = buttons.current.get(`network:${target.id}:down`);
+          if (up && !up.disabled) up.focus();
+          else if (down && !down.disabled) down.focus();
+        }
       }
     } else {
       const keys =
@@ -157,6 +175,12 @@ export function VpnPanel({
   const removeConfig = (config: VpnConfig, index: number) => {
     setWant({ kind: "remove", index, name: config.name });
     return run(() => onRemoveConfig(config.name));
+  };
+
+  const hideNetwork = (link: LinkStatus, index: number) => {
+    if (busy) return;
+    setWant({ kind: "removeNetwork", index, id: link.id });
+    void run(() => onHideNetwork(link.id));
   };
 
   return (
@@ -242,7 +266,7 @@ export function VpnPanel({
         ))
       )}
 
-      {vpnPriorityVisible(vpnEnabled, pool.configs.length) && (
+      {vpnPriorityVisible(vpnEnabled, pool.configs.length, networks.length) && (
         <>
           <div className="section-head vpn-subhead">
             <span className="section-title">Network priority</span>
@@ -257,6 +281,7 @@ export function VpnPanel({
               busy={busy}
               bindRef={bindRef}
               onMove={(by) => moveNetwork(i, by)}
+              onHide={() => hideNetwork(link, i)}
             />
           ))}
         </>
@@ -416,9 +441,10 @@ interface NetworkRowProps {
   busy: boolean;
   bindRef: (key: string) => (el: HTMLButtonElement | null) => void;
   onMove: (by: -1 | 1) => void;
+  onHide: () => void;
 }
 
-function NetworkPriorityRow({ link, color, index, total, busy, bindRef, onMove }: NetworkRowProps) {
+function NetworkPriorityRow({ link, color, index, total, busy, bindRef, onMove, onHide }: NetworkRowProps) {
   const label = vpnLabel(link.vpn);
   const detail = [label, link.vpn.config].filter(Boolean).join(" · ");
 
@@ -463,6 +489,22 @@ function NetworkPriorityRow({ link, color, index, total, busy, bindRef, onMove }
         >
           <ChevronDown size={16} />
         </MoveButton>
+        {/* Plugging it back in brings it back, last, so removing needs no confirmation. */}
+        {!link.present && (
+          <button
+            type="button"
+            className="icon-button"
+            aria-label={`Remove ${link.name}`}
+            title={`Remove ${link.name}`}
+            aria-disabled={busy}
+            ref={bindRef(`network:${link.id}:remove`)}
+            onClick={() => {
+              if (!busy) onHide();
+            }}
+          >
+            <X size={16} />
+          </button>
+        )}
       </div>
     </div>
   );

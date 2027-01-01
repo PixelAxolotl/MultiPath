@@ -3,6 +3,7 @@ import { ChevronRight } from "lucide-react";
 import {
   addVpnConfigs,
   errorText,
+  hideVpnNetwork,
   orderVpnConfigs,
   orderVpnNetworks,
   removeVpnConfig,
@@ -114,6 +115,7 @@ export function Settings({ status, onStatus, onBack, update }: Props) {
               onRemoveConfig={(name) => vpnCommand(removeVpnConfig(name))}
               onOrderConfigs={(names) => vpnCommand(orderVpnConfigs(names))}
               onOrderNetworks={(ids) => vpnCommand(orderVpnNetworks(ids))}
+              onHideNetwork={(id) => vpnCommand(hideVpnNetwork(id))}
             />
           </>
         )}

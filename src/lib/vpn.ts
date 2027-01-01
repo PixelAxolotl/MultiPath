@@ -29,8 +29,8 @@ export function vpnConfigDetail(
   return networkName ? `On ${networkName}` : "Spare";
 }
 
-export function vpnPriorityVisible(enabled: boolean, configCount: number): boolean {
-  return enabled && configCount > 0;
+export function vpnPriorityVisible(enabled: boolean, configCount: number, networkCount: number): boolean {
+  return enabled && configCount > 0 && networkCount > 0;
 }
 
 /** The networks in the pool's order; ids with no known network are skipped. */

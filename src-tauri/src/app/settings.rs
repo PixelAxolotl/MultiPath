@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::PathBuf;
 
@@ -64,6 +64,8 @@ pub struct Settings {
     pub vpn_configs: Vec<String>,
     /// Ordered network link ids; unlisted networks come after these.
     pub vpn_networks: Vec<String>,
+    /// Networks taken out of the priority list; left out while they aren't present.
+    pub vpn_hidden_networks: Vec<String>,
 }
 
 impl Default for Settings {
@@ -82,6 +84,7 @@ impl Default for Settings {
             vpn_mode: VpnMode::default(),
             vpn_configs: Vec::new(),
             vpn_networks: Vec::new(),
+            vpn_hidden_networks: Vec::new(),
         }
     }
 }
@@ -89,6 +92,55 @@ impl Default for Settings {
 impl Settings {
     pub fn link(&self, id: &str) -> LinkPrefs {
         self.links.get(id).cloned().unwrap_or_default()
+    }
+
+    /// The saved VPN order as the popup shows it: hidden networks left out while absent.
+    pub fn vpn_networks_visible(&self, links: &[(String, bool)]) -> Vec<String> {
+        let all: Vec<String> = links.iter().map(|(id, _)| id.clone()).collect();
+        let present: HashSet<&str> = links
+            .iter()
+            .filter(|(_, here)| *here)
+            .map(|(id, _)| id.as_str())
+            .collect();
+        crate::engine::ordered(&self.vpn_networks, &all)
+            .into_iter()
+            .filter(|id| !(self.vpn_hidden_networks.contains(id) && !present.contains(id.as_str())))
+            .collect()
+    }
+
+    /// The saved order after the popup reorders the visible networks: what it sent first,
+    /// then hidden absent ones, so a hidden network never jumps ahead of a visible one.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn vpn_networks_reordered(
+        &self,
+        requested: &[String],
+        links: &[(String, bool)],
+    ) -> Vec<String> {
+        let visible = self.vpn_networks_visible(links);
+        let mut next = crate::engine::ordered(requested, &visible);
+        let hidden_absent: Vec<String> = links
+            .iter()
+            .filter(|(id, here)| !here && self.vpn_hidden_networks.contains(id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        next.extend(crate::engine::ordered(&self.vpn_networks, &hidden_absent));
+        next
+    }
+
+    /// Takes a network out of the VPN order and hides it while it isn't present.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn hide_vpn_network(&mut self, id: &str, links: &[(String, bool)]) -> Result<(), String> {
+        match links.iter().find(|(known, _)| known == id) {
+            None => Err(format!("Unknown network: {id}")),
+            Some((_, true)) => Err("That network is connected".into()),
+            Some((_, false)) => {
+                self.vpn_networks.retain(|saved| saved != id);
+                if !self.vpn_hidden_networks.iter().any(|saved| saved == id) {
+                    self.vpn_hidden_networks.push(id.to_owned());
+                }
+                Ok(())
+            }
+        }
     }
 
     /// What the balancer needs to know.
@@ -173,6 +225,82 @@ mod tests {
         assert!(old.vpn_networks.is_empty());
         let default = Settings::default();
         assert!(default.vpn_configs.is_empty() && default.vpn_networks.is_empty());
+    }
+
+    #[test]
+    fn hidden_networks_load_and_default_empty() {
+        let old: Settings = serde_json::from_str(r#"{"on":false}"#).unwrap();
+        assert!(old.vpn_hidden_networks.is_empty());
+        let chosen: Settings = serde_json::from_str(r#"{"vpnHiddenNetworks":["a"]}"#).unwrap();
+        assert_eq!(chosen.vpn_hidden_networks, ["a"]);
+    }
+
+    #[test]
+    fn hiding_takes_a_network_out_of_the_order_once() {
+        let mut settings = Settings {
+            vpn_networks: vec!["a".into(), "b".into()],
+            ..Default::default()
+        };
+        let links = vec![("a".to_owned(), false), ("b".to_owned(), true)];
+        assert!(settings.hide_vpn_network("a", &links).is_ok());
+        assert_eq!(settings.vpn_networks, ["b"]);
+        assert_eq!(settings.vpn_hidden_networks, ["a"]);
+        assert!(settings.hide_vpn_network("a", &links).is_ok());
+        assert_eq!(settings.vpn_hidden_networks, ["a"]);
+        assert_eq!(
+            settings.hide_vpn_network("b", &links),
+            Err("That network is connected".into())
+        );
+        assert_eq!(
+            settings.hide_vpn_network("ghost", &links),
+            Err("Unknown network: ghost".into())
+        );
+        assert_eq!(settings.vpn_networks, ["b"]);
+        assert_eq!(settings.vpn_hidden_networks, ["a"]);
+    }
+
+    #[test]
+    fn hidden_networks_show_only_while_present() {
+        let settings = Settings {
+            vpn_networks: vec!["a".into(), "b".into()],
+            vpn_hidden_networks: vec!["x".into()],
+            ..Default::default()
+        };
+        let absent = vec![
+            ("a".to_owned(), true),
+            ("b".to_owned(), true),
+            ("x".to_owned(), false),
+        ];
+        assert_eq!(settings.vpn_networks_visible(&absent), ["a", "b"]);
+        let present = vec![
+            ("a".to_owned(), true),
+            ("b".to_owned(), true),
+            ("x".to_owned(), true),
+        ];
+        assert_eq!(settings.vpn_networks_visible(&present), ["a", "b", "x"]);
+    }
+
+    #[test]
+    fn reordering_keeps_hidden_networks_last() {
+        let mut settings = Settings {
+            vpn_networks: vec!["a".into(), "x".into(), "b".into()],
+            vpn_hidden_networks: vec!["x".into()],
+            ..Default::default()
+        };
+        let links = vec![
+            ("a".to_owned(), true),
+            ("b".to_owned(), true),
+            ("x".to_owned(), false),
+        ];
+        let next = settings.vpn_networks_reordered(&["b".into(), "a".into()], &links);
+        assert_eq!(next, ["b", "a", "x"]);
+        settings.vpn_networks = next;
+        let back = vec![
+            ("a".to_owned(), true),
+            ("b".to_owned(), true),
+            ("x".to_owned(), true),
+        ];
+        assert_eq!(settings.vpn_networks_visible(&back), ["b", "a", "x"]);
     }
 
     #[test]

@@ -207,9 +207,12 @@ pub fn build(state: &AppState) -> Status {
     };
     #[cfg(not(windows))]
     let folder: Vec<String> = Vec::new();
-    let all_ids: Vec<String> = all_links.iter().map(|link| link.id.clone()).collect();
     let pool_configs_order = crate::engine::ordered(&settings.vpn_configs, &folder);
-    let pool_networks = crate::engine::ordered(&settings.vpn_networks, &all_ids);
+    let present_ids: Vec<(String, bool)> = all_links
+        .iter()
+        .map(|link| (link.id.clone(), link.info().present))
+        .collect();
+    let pool_networks = settings.vpn_networks_visible(&present_ids);
     let mut links: Vec<LinkStatus> = all_links
         .iter()
         .map(|link| {
