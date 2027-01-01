@@ -338,6 +338,7 @@ pub fn tooltip(status: &Status) -> String {
         .links
         .iter()
         .filter(|l| l.present && l.enabled && l.health != "down")
+        .filter(|l| !matches!(l.vpn.state, "blocked" | "failed"))
         .count();
     match combining {
         1 => "MultiPath — on, 1 network".into(),

@@ -102,6 +102,10 @@ impl Flows {
     pub fn set_abort(&self, id: u64, handle: AbortHandle) {
         if let Some(flow) = self.map.lock().unwrap().get(&id) {
             *flow.abort.lock().unwrap() = Some(handle);
+            // The network may have gone before there was a handle to abort.
+            if flow.proto == Proto::Udp && flow.losing.load(Ordering::Relaxed) {
+                flow.abort();
+            }
         }
     }
 
@@ -181,6 +185,18 @@ mod tests {
         }
         let left: Vec<_> = flows.snapshot().iter().map(|f| f.src.port()).collect();
         assert_eq!(left, vec![2]);
+    }
+
+    #[tokio::test]
+    async fn a_udp_flow_lost_before_its_handle_is_set_still_ends() {
+        let flows = Flows::default();
+        let flow = flows.open(Proto::Udp, addr(1), addr(443));
+        flow.link.set("wifi".into()).unwrap();
+        let task = tokio::spawn(std::future::pending::<()>());
+        assert_eq!(flows.abort_lost("wifi", None), 1);
+        flows.set_abort(flow.id, task.abort_handle());
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(1), task).await;
+        assert!(ended.expect("the relay kept running").is_err());
     }
 
     #[tokio::test]

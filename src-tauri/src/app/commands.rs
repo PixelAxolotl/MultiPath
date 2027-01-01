@@ -328,12 +328,12 @@ async fn order_vpn_configs_impl(app: &AppHandle, names: Vec<String>) -> Result<S
             return false;
         }
         s.vpn_configs = next;
+        state.note_vpn_reorder();
         true
     });
     if !changed {
         return Ok(current(app));
     }
-    state.note_vpn_reorder();
     apply_vpn(app, &state).await?;
     Ok(current(app))
 }
@@ -355,12 +355,12 @@ async fn order_vpn_networks_impl(app: &AppHandle, ids: Vec<String>) -> Result<St
             return false;
         }
         s.vpn_networks = next;
+        state.note_vpn_reorder();
         true
     });
     if !changed {
         return Ok(current(app));
     }
-    state.note_vpn_reorder();
     apply_vpn(app, &state).await?;
     Ok(current(app))
 }

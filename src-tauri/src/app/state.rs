@@ -135,6 +135,7 @@ impl AppState {
         &self.vpn_dir
     }
 
+    /// Call it inside `update_settings_if`, with the new order.
     #[cfg(windows)]
     pub fn note_vpn_reorder(&self) {
         self.vpn_reorders.fetch_add(1, Ordering::Relaxed);
@@ -150,7 +151,13 @@ impl AppState {
     }
 
     #[cfg(windows)]
-    fn make_vpn_config(&self, settings: &Settings, configs: Vec<PoolConfig>) -> VpnConfig {
+    fn make_vpn_config(&self, configs: Vec<PoolConfig>) -> VpnConfig {
+        // Read together: a new count with the old order would hide the reorder
+        // from the VPN manager.
+        let (settings, reorders) = {
+            let settings = self.settings.lock().unwrap();
+            (settings.clone(), self.vpn_reorders.load(Ordering::Relaxed))
+        };
         let folder_names: Vec<String> = configs.iter().map(|config| config.name.clone()).collect();
         let order = ordered(&settings.vpn_configs, &folder_names);
         let mut by_name: HashMap<String, PoolConfig> = configs
@@ -171,7 +178,7 @@ impl AppState {
             configs: ordered_configs,
             networks: ordered(&settings.vpn_networks, &all_ids),
             relaxed: settings.vpn_mode == VpnMode::Relaxed,
-            reorders: self.vpn_reorders.load(Ordering::Relaxed),
+            reorders,
         }
     }
 
@@ -193,12 +200,11 @@ impl AppState {
         if !self.is_on() {
             return Ok(());
         }
-        let settings = self.settings();
         let configs = self
             .read_vpn_configs()
             .await
             .map_err(|err| format!("Couldn't read VPN configs: {err}"))?;
-        let config = self.make_vpn_config(&settings, configs);
+        let config = self.make_vpn_config(configs);
         let want_vpn = !config.configs.is_empty();
         let have_vpn = self.links.dns_needs_tunnel();
         if want_vpn != have_vpn {
@@ -227,7 +233,7 @@ impl AppState {
         let settings = self.settings();
         #[cfg(windows)]
         let vpn = match self.read_vpn_configs().await {
-            Ok(configs) => Some(self.make_vpn_config(&settings, configs)),
+            Ok(configs) => Some(self.make_vpn_config(configs)),
             Err(err) => {
                 self.busy.store(false, Ordering::Relaxed);
                 log::error!("could not read VPN configs: {err}");

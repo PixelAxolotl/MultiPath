@@ -261,9 +261,11 @@ impl Vpn {
     /// Ends the manager, which stops all tunnels, then restores the policy.
     pub async fn stop(mut self) {
         let _ = self.stop.send(true);
-        if let Some(task) = self.manager.take() {
+        // Kept in `self` while waiting: if the caller gives up, `drop` aborts it.
+        if let Some(task) = self.manager.as_mut() {
             let _ = task.await;
         }
+        self.manager = None;
         self.restore();
         log::info!("VPN stopped");
     }
@@ -1360,6 +1362,20 @@ mod tests {
         assert_eq!(fake.stops().iter().filter(|name| *name == "c1").count(), 1);
         assert!(fake.violations().is_empty(), "{:?}", fake.violations());
         vpn.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_that_takes_too_long_still_ends_the_manager() {
+        let links = test_links(&["A"]);
+        let router = router(&links);
+        let fake = Fake::new();
+        let vpn = start_fake(vpn_config(&["A"], &["c1"], false), &links, &router, &fake).await;
+        wait_until(|| fake.active().contains("c1")).await;
+        let _never_released = fake.gate_stop("c1");
+        let stopped = tokio::time::timeout(Duration::from_secs(5), vpn.stop()).await;
+        assert!(stopped.is_err());
+        // The manager's share of the tunnels, and so of the DNS block, is gone.
+        wait_until(|| Arc::strong_count(&fake.state) == 1).await;
     }
 
     #[tokio::test(start_paused = true)]

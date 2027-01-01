@@ -5,6 +5,7 @@
 
 use std::io;
 use std::ptr;
+use std::sync::{Mutex, PoisonError};
 
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{HANDLE, NO_ERROR};
@@ -34,6 +35,9 @@ const DNS_PORT: u16 = 53;
 /// passed to [`DnsGuard::permit`], until dropped.
 pub struct DnsGuard {
     engine: HANDLE,
+    /// A WFP session allows one transaction at a time, and the MultiPath
+    /// adapter and the tunnels are permitted from different tasks.
+    changing: Mutex<()>,
 }
 
 /// Filters that allow DNS through one interface; pass back to `revoke`.
@@ -64,7 +68,10 @@ impl DnsGuard {
             },
             "opening the WFP engine",
         )?;
-        let guard = DnsGuard { engine };
+        let guard = DnsGuard {
+            engine,
+            changing: Mutex::new(()),
+        };
         guard.install_blocks()?;
         Ok(guard)
     }
@@ -77,7 +84,7 @@ impl DnsGuard {
             &format!("converting interface {if_index} to a LUID"),
         )?;
         let mut luid = unsafe { net_luid.Value };
-        let filters = transaction(self.engine, || {
+        let filters = self.transaction(|| {
             let mut filters = Vec::with_capacity(2);
             for (layer, family) in [
                 (FWPM_LAYER_ALE_AUTH_CONNECT_V4, "IPv4"),
@@ -100,6 +107,7 @@ impl DnsGuard {
 
     /// Removes the filters a permit added.
     pub fn revoke(&self, permit: DnsPermit) {
+        let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
         for id in permit.filters {
             let code = unsafe { FwpmFilterDeleteById0(self.engine, id) };
             if code != NO_ERROR {
@@ -111,8 +119,13 @@ impl DnsGuard {
         }
     }
 
+    fn transaction<T>(&self, work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        transaction(self.engine, work)
+    }
+
     fn install_blocks(&self) -> io::Result<()> {
-        transaction(self.engine, || {
+        self.transaction(|| {
             let sublayer = FWPM_SUBLAYER0 {
                 subLayerKey: SUBLAYER_KEY,
                 displayData: display_data(),

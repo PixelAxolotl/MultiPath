@@ -107,6 +107,7 @@ button.chip:hover {
   color: var(--warn);
   font-size: 12px;
   line-height: 16px;
+  white-space: pre-line;
 }
 
 /* A newer version, found by the check at start */
