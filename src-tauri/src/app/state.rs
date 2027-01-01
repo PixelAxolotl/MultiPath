@@ -67,7 +67,18 @@ pub struct AppState {
     pub flow_counts: Mutex<FlowCounts>,
     /// Keeps the health probes running for as long as the app does.
     health_stop: watch::Sender<bool>,
+    /// Set when the app is quitting; remembered for later checks.
+    quitting: watch::Sender<bool>,
+    #[cfg(all(test, windows))]
+    pub(crate) adapter_opener: Mutex<Option<AdapterOpener>>,
 }
+
+#[cfg(all(test, windows))]
+type AdapterOpener = Box<
+    dyn Fn() -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = io::Result<Arc<SharedAdapter>>> + Send>,
+        > + Send,
+>;
 
 impl AppState {
     pub fn new(config_dir: PathBuf, start_on_login: bool) -> AppState {
@@ -102,11 +113,27 @@ impl AppState {
             start_on_login: AtomicBool::new(start_on_login),
             flow_counts: Mutex::new(FlowCounts::default()),
             health_stop: watch::channel(false).0,
+            quitting: watch::channel(false).0,
+            #[cfg(all(test, windows))]
+            adapter_opener: Mutex::new(None),
         }
     }
 
     pub fn health_stop(&self) -> watch::Receiver<bool> {
         self.health_stop.subscribe()
+    }
+
+    pub fn begin_quitting(&self) {
+        let _ = self.quitting.send_replace(true);
+    }
+
+    pub fn is_quitting(&self) -> bool {
+        *self.quitting.borrow()
+    }
+
+    #[cfg(windows)]
+    fn quitting(&self) -> watch::Receiver<bool> {
+        self.quitting.subscribe()
     }
 
     pub fn is_on(&self) -> bool {
@@ -251,6 +278,13 @@ impl AppState {
 
     #[cfg(windows)]
     async fn ensure_shared_adapter(&self) -> io::Result<Arc<SharedAdapter>> {
+        #[cfg(all(test, windows))]
+        let injected = self.adapter_opener.lock().unwrap().take();
+        #[cfg(all(test, windows))]
+        if let Some(opener) = injected {
+            let future = opener();
+            return ensure_adapter(&self.adapter, SharedAdapter::is_running, move || future).await;
+        }
         ensure_adapter(
             &self.adapter,
             SharedAdapter::is_running,
@@ -268,33 +302,59 @@ impl AppState {
     async fn turn_on_locked(&self) -> Result<(), String> {
         let started_at = Instant::now();
         let mut engine = self.engine.lock().await;
-        if engine.is_some() {
+        if engine.is_some() || self.is_quitting() {
             return Ok(());
         }
         self.busy.store(true, Ordering::Relaxed);
         let settings = self.settings();
         #[cfg(windows)]
-        let vpn = match self.wanted_vpn_config().await {
-            Ok(config) => Some(config),
-            Err(err) => {
+        let vpn = {
+            let wanted = self.wanted_vpn_config().await;
+            if self.is_quitting() {
                 self.busy.store(false, Ordering::Relaxed);
-                log::error!("could not read VPN configs: {err}");
-                let message = format!("Couldn't turn on: {err}");
-                *self.error.lock().unwrap() = Some(message.clone());
-                return Err(message);
+                return Ok(());
+            }
+            match wanted {
+                Ok(config) => Some(config),
+                Err(err) => {
+                    self.busy.store(false, Ordering::Relaxed);
+                    log::error!("could not read VPN configs: {err}");
+                    let message = format!("Couldn't turn on: {err}");
+                    *self.error.lock().unwrap() = Some(message.clone());
+                    return Err(message);
+                }
             }
         };
         #[cfg(windows)]
-        let adapter = match self.ensure_shared_adapter().await {
-            Ok(adapter) => adapter,
-            Err(err) => {
+        let adapter = {
+            let mut quit = self.quitting();
+            let opened = tokio::select! {
+                biased;
+                _ = wait_quitting(&mut quit) => {
+                    self.busy.store(false, Ordering::Relaxed);
+                    return Ok(());
+                }
+                opened = self.ensure_shared_adapter() => opened,
+            };
+            if self.is_quitting() {
                 self.busy.store(false, Ordering::Relaxed);
-                log::error!("could not open the adapter: {err}");
-                let message = format!("Couldn't turn on: {err}");
-                *self.error.lock().unwrap() = Some(message.clone());
-                return Err(message);
+                return Ok(());
+            }
+            match opened {
+                Ok(adapter) => adapter,
+                Err(err) => {
+                    self.busy.store(false, Ordering::Relaxed);
+                    log::error!("could not open the adapter: {err}");
+                    let message = format!("Couldn't turn on: {err}");
+                    *self.error.lock().unwrap() = Some(message.clone());
+                    return Err(message);
+                }
             }
         };
+        if self.is_quitting() {
+            self.busy.store(false, Ordering::Relaxed);
+            return Ok(());
+        }
         let config = EngineConfig {
             dns: settings.dns.clone(),
             #[cfg(windows)]
@@ -457,6 +517,18 @@ mod bypass_tests {
         );
         assert!(!state.links.bypass_listed());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(windows)]
+async fn wait_quitting(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
     }
 }
 
@@ -819,5 +891,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(stayed.is_empty(), "routes stayed: {stayed:?}");
         assert!(wrong_metrics.is_empty(), "wrong metrics: {wrong_metrics:?}");
+    }
+
+    #[tokio::test]
+    async fn quitting_during_start_does_not_wait_for_the_adapter() {
+        let dir = std::env::temp_dir().join(format!("multipath-quit-start-{}", std::process::id()));
+        let state = Arc::new(AppState::new(dir.clone(), false));
+        state.settings.lock().unwrap().on = true;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_c = entered.clone();
+        *state.adapter_opener.lock().unwrap() = Some(Box::new(move || {
+            let entered = entered_c.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                std::future::pending::<io::Result<Arc<SharedAdapter>>>().await
+            })
+        }));
+        let turning_on = {
+            let state = state.clone();
+            tokio::spawn(async move { state.turn_on().await })
+        };
+        tokio::time::timeout(Duration::from_secs(1), entered.notified())
+            .await
+            .expect("adapter opener was not called");
+        state.begin_quitting();
+        let turning_off = {
+            let state = state.clone();
+            tokio::spawn(async move { state.turn_off(false).await })
+        };
+        tokio::time::timeout(Duration::from_secs(1), turning_off)
+            .await
+            .expect("turn_off waited for a quitting start")
+            .unwrap();
+        let turned_on = tokio::time::timeout(Duration::from_secs(1), turning_on)
+            .await
+            .expect("turn_on did not stop waiting for the adapter")
+            .unwrap();
+        assert!(
+            turned_on.is_ok(),
+            "abandoned start returned an error: {turned_on:?}"
+        );
+        assert!(state.engine.lock().await.is_none());
+        assert!(!state.is_on());
+        assert!(state.settings.lock().unwrap().on);
+        assert!(!state.busy.load(Ordering::Relaxed));
+        assert!(state.error.lock().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

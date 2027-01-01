@@ -139,6 +139,7 @@ pub fn run() {
             if let RunEvent::Exit = event {
                 // Give the PC its own routing back before going.
                 let state = app.state::<AppState>();
+                state.begin_quitting();
                 tauri::async_runtime::block_on(async {
                     state.turn_off(false).await;
                     // Before the instance lock goes, so a restarting copy finds
