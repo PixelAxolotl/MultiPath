@@ -108,6 +108,8 @@ pub struct Engine {
     #[cfg(windows)]
     adapter_dns: crate::sys::AdapterDns,
     #[cfg(windows)]
+    metric: crate::sys::InterfaceMetric,
+    #[cfg(windows)]
     prefer_ipv4: Option<PreferIpv4>,
     #[cfg(windows)]
     vpn: Option<vpn::Vpn>,
@@ -156,7 +158,7 @@ impl Engine {
         }
     }
 
-    /// Stops capturing and removes the adapter.
+    /// Stops capturing and leaves the shared adapter idle.
     pub async fn stop(self) {
         // Routes first, so traffic goes straight back to the real networks.
         #[cfg(not(target_os = "macos"))]
@@ -165,6 +167,7 @@ impl Engine {
         {
             drop(self.ipv6_address);
             drop(self.adapter_dns);
+            drop(self.metric);
         }
         #[cfg(target_os = "macos")]
         self.tunnel.close().await;
@@ -262,6 +265,7 @@ async fn start_windows(
     };
 
     let ipv6_address = crate::sys::Address::add(adapter.if_index(), IpAddr::V6(TUN_V6), 64, false)?;
+    let metric = crate::sys::InterfaceMetric::set(adapter.if_index(), TUN_METRIC.into())?;
     let adapter_dns = crate::sys::AdapterDns::set(adapter.if_index(), &dns)?;
     // Sites with both families are reached over IPv4, which every network has,
     // so their connections can be spread across all of them.
@@ -318,6 +322,7 @@ async fn start_windows(
         adapter,
         ipv6_address,
         adapter_dns,
+        metric,
         prefer_ipv4,
         vpn,
         stop,

@@ -7,6 +7,7 @@ mod dns_guard;
 mod elevation;
 mod icmp;
 mod instance;
+mod interface_metric;
 mod prefix_policy;
 mod routes;
 mod sockets;
@@ -18,6 +19,9 @@ pub use dns_guard::DnsGuard;
 pub use elevation::{can_elevate, elevates_in_place, is_elevated, relaunch_elevated, run_elevated};
 pub use icmp::icmp_echo;
 pub use instance::Instance;
+#[cfg(test)]
+pub use interface_metric::metrics;
+pub use interface_metric::{InterfaceMetric, IDLE_METRIC};
 pub use prefix_policy::PreferIpv4;
 pub use routes::{Address, Route};
 pub use sockets::{

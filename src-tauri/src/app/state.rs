@@ -757,6 +757,19 @@ mod tests {
             .as_ref()
             .expect("needs administrator rights")
             .if_index();
+        let mut wrong_metrics = Vec::new();
+        let mut check_metric = |want: u32, when: &str| {
+            let (v4, v6) = crate::sys::metrics(index);
+            if v4 != Some(want) {
+                wrong_metrics.push(format!("{when}: IPv4 metric {v4:?}"));
+            }
+            if let Some(metric) = v6 {
+                if metric != want {
+                    wrong_metrics.push(format!("{when}: IPv6 metric {metric:?}"));
+                }
+            }
+        };
+        check_metric(9000, "idle after warm-up");
         let mut stayed = Vec::new();
         for (name, vpn) in [("no VPN", false), ("VPN", true), ("VPN again", true)] {
             if vpn {
@@ -770,6 +783,7 @@ mod tests {
                 std::fs::write(dir.join("wireguard/test.conf"), text).unwrap();
             }
             state.turn_on().await.unwrap();
+            check_metric(5, name);
             eprintln!("{name}, on: {:?}", crate::engine::capture_routes_on(index));
             // Traffic in flight while turning off, as on a real PC.
             let traffic: Vec<_> = (0..40)
@@ -788,6 +802,7 @@ mod tests {
                 .collect();
             tokio::time::sleep(Duration::from_secs(6)).await;
             state.turn_off(false).await;
+            check_metric(9000, &format!("{name} off"));
             for wait in [0, 1, 4] {
                 tokio::time::sleep(Duration::from_secs(wait)).await;
                 let left = crate::engine::capture_routes_on(index);
@@ -803,5 +818,6 @@ mod tests {
         state.release_adapter().await;
         let _ = std::fs::remove_dir_all(&dir);
         assert!(stayed.is_empty(), "routes stayed: {stayed:?}");
+        assert!(wrong_metrics.is_empty(), "wrong metrics: {wrong_metrics:?}");
     }
 }

@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tun::AbstractDevice;
 
-use super::{tun_config, wintun_path, TUN_METRIC};
+use super::{tun_config, wintun_path};
 use crate::net::wg::translate::{ipv4_source, Translator};
 
 const STACK_CAPACITY: usize = 4096;
@@ -240,7 +240,7 @@ impl SharedAdapter {
                 loop {
                     let attempt = || -> io::Result<(RealReader, tun::DeviceWriter, u32)> {
                         let mut config = tun_config();
-                        config.metric(TUN_METRIC);
+                        config.metric(crate::sys::IDLE_METRIC as u16);
                         config.platform_config(|p| {
                             p.wintun_file(wintun.clone().into_os_string());
                         });
