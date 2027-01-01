@@ -47,6 +47,17 @@ A tray app for **Windows, Linux and macOS (Apple silicon)**, inspired by [Plexo]
 4. Health probes take dead links out of rotation; per-link counters feed the popup once a second. A link that goes
    unusable has its flows closed, so apps reconnect through another one (`engine::close_flows_on_lost_links`).
 
+**WireGuard VPNs (Windows only).** Configs are ranked and matched live to ranked networks (`engine/assign.rs`,
+`engine/vpn.rs`). Every VPN runs on the one `MultiPath` adapter, which opens when the app starts as administrator and
+stays until it quits, because creating a Wintun adapter takes about 10 s. Each running VPN gets an internal address
+from 10.77.1.1-254; `engine/adapter.rs` sends packets from it to that VPN and everything else to the stack, and
+`net/wg/` swaps it for the config's own address. A packet that can't be placed is dropped. Lockdown blocks networks
+without a working VPN, Relaxed lets them connect directly; DNS (port 53) leaves only through a VPN in both.
+
+**Apps that skip the VPN** are listed by program file name. `router::Via::Direct` flows leave through the real card in
+both modes, with their own epoch and health (`Link::direct_*`), so a VPN change doesn't close them. Whatever is unclear
+stays in the VPN: no owner or several, IPv6, ping, port 53, `svchost.exe`, `System` and MultiPath itself.
+
 Privileges are needed for the adapter and routes: administrator on Windows, `cap_net_admin,cap_net_raw` (or root) on
 Linux. The app asks for them and relaunches itself (`sys::relaunch_elevated`): UAC on Windows, `pkexec setcap` on
 Linux, where capabilities only apply from the next start. The `.deb` runs that `setcap` on install, so an installed
@@ -136,6 +147,15 @@ scripts/release.sh --macos-from <dir>   # sign the macOS workflow's artifact her
 
 ### Windows
 - Routes added with `CreateIpForwardEntry2` outlive the process. Always remove them on stop, and clean up stale ones at startup.
+- Never keep a Win32 row that an `Initialize…Entry` call filled as a plain Rust value: unset `bool` fields hold 255,
+  which is undefined behaviour. `MIB_IPFORWARD_ROW2` did this, and collecting the routes silently lost them all, so they
+  stayed after turning off. Use `MaybeUninit` and store only your own fields (`sys/windows/routes.rs`).
+- The idle adapter must attract nothing: no capture routes, DNS servers or IPv6 address, and interface metric 9000. It
+  is 5 only while on (`sys::InterfaceMetric`).
+- Finding a flow's app means reading the whole socket table (about 30 ms with 10,000 sockets), so `engine/owners.rs`
+  shares reads. A flow may only use a read that started after it arrived: an older one can name the wrong app and leak.
+- `turning_off_removes_the_capture_routes` (ignored) needs administrator rights and MultiPath closed. Run it after
+  touching the adapter, routes or metric.
 - Win32 error 5010 (object already exists) is treated as success when adding routes and addresses.
 - Windows prefers IPv6 even from the adapter's ULA. Since usually only some links have IPv6, the engine raises the
   IPv4 precedence (`::ffff:0:0/96` → 45, active store) while on (`sys::PreferIpv4`); otherwise IPv6 flows pile onto one link.
