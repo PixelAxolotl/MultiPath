@@ -195,6 +195,7 @@ async fn start_real(
     let (guard, internal, from_adapter, to_adapter, translator) = port.into_parts();
     // The encrypted socket leaves through the real card, never the tunnel.
     let socket = dial::udp(&info, false)?;
+    pump::make_room_for_bursts(&socket);
     socket.connect(wg.endpoint).await?;
     let tunn = Tunn::new(
         StaticSecret::from(wg.private_key),

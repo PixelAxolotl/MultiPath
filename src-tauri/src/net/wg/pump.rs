@@ -15,6 +15,15 @@ use super::translate::Translator;
 // initiation (148 bytes) fits comfortably too.
 const BUF: usize = 65_535 + 32;
 
+/// The default 64 KB holds about 45 packets, so a fast download overflows it.
+const RECV_BUFFER: usize = 4 * 1024 * 1024;
+
+pub fn make_room_for_bursts(socket: &UdpSocket) {
+    if let Err(err) = socket2::SockRef::from(socket).set_recv_buffer_size(RECV_BUFFER) {
+        log::warn!("couldn't enlarge the VPN receive buffer: {err}");
+    }
+}
+
 async fn send_net(socket: &UdpSocket, bytes: &[u8]) {
     // Windows reports an unreachable peer port as ConnectionReset on a connected socket;
     // that must not kill the tunnel, so log and carry on.
@@ -319,6 +328,21 @@ mod tests {
 
         handle_a.abort();
         handle_b.abort();
+    }
+
+    #[tokio::test]
+    async fn a_burst_waits_in_the_socket() {
+        let (receiver, sender) = connected_sockets().await;
+        super::make_room_for_bursts(&receiver);
+        for _ in 0..1000 {
+            sender.send(&[0; 1400]).await.unwrap();
+        }
+        let mut buf = [0; 1400];
+        let mut got = 0;
+        while let Ok(Ok(_)) = timeout(Duration::from_millis(200), receiver.recv(&mut buf)).await {
+            got += 1;
+        }
+        assert_eq!(got, 1000);
     }
 
     #[tokio::test]
