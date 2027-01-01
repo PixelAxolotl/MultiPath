@@ -698,4 +698,75 @@ mod tests {
         assert_eq!(adapter.id, 1);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
+
+    /// Turning off must leave the idle adapter without capture routes. Needs
+    /// administrator rights, MultiPath closed, and briefly interrupts traffic.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs administrator rights"]
+    async fn turning_off_removes_the_capture_routes() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+        crate::app::headless::log_to_stderr();
+        let dir = std::env::temp_dir().join(format!("multipath-routes-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("wireguard")).unwrap();
+        let state = Arc::new(AppState::new(dir.clone(), false));
+        tokio::spawn(crate::net::health::run(
+            state.links.clone(),
+            state.health_stop(),
+        ));
+        state.warm_adapter().await;
+        let index = state
+            .adapter
+            .lock()
+            .await
+            .as_ref()
+            .expect("needs administrator rights")
+            .if_index();
+        let mut stayed = Vec::new();
+        for (name, vpn) in [("no VPN", false), ("VPN", true), ("VPN again", true)] {
+            if vpn {
+                // Made-up keys and a documentation address: nothing answers.
+                let key = |byte| STANDARD.encode([byte; 32]);
+                let text = format!(
+                    "[Interface]\nPrivateKey = {}\nAddress = 10.99.0.2/32\n\n[Peer]\nPublicKey = {}\nAllowedIPs = 0.0.0.0/0\nEndpoint = 192.0.2.1:51820\n",
+                    key(7),
+                    key(9)
+                );
+                std::fs::write(dir.join("wireguard/test.conf"), text).unwrap();
+            }
+            state.turn_on().await.unwrap();
+            eprintln!("{name}, on: {:?}", crate::engine::capture_routes_on(index));
+            // Traffic in flight while turning off, as on a real PC.
+            let traffic: Vec<_> = (0..40)
+                .map(|n| {
+                    tokio::spawn(async move {
+                        for _ in 0..20 {
+                            let dest = (std::net::Ipv4Addr::new(1, 1, 1, 1), 443);
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(300 + n * 5),
+                                tokio::net::TcpStream::connect(dest),
+                            )
+                            .await;
+                        }
+                    })
+                })
+                .collect();
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            state.turn_off(false).await;
+            for wait in [0, 1, 4] {
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                let left = crate::engine::capture_routes_on(index);
+                eprintln!("{name}, off, {wait} s later: {left:?}");
+                if !left.is_empty() {
+                    stayed.push(format!("{name}: {left:?}"));
+                }
+            }
+            for task in traffic {
+                task.abort();
+            }
+        }
+        state.release_adapter().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(stayed.is_empty(), "routes stayed: {stayed:?}");
+    }
 }

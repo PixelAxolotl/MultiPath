@@ -431,6 +431,14 @@ pub fn clean_up_stale() {
     }
 }
 
+#[cfg(all(test, windows))]
+pub fn capture_routes_on(if_index: u32) -> Vec<String> {
+    capture_routes()
+        .filter(|(prefix, len)| Route::exists(if_index, *prefix, *len))
+        .map(|(prefix, len)| format!("{prefix}/{len}"))
+        .collect()
+}
+
 /// Returns once the engine is told to stop, or once it's gone.
 async fn stopped(stop: &mut watch::Receiver<bool>) {
     while !*stop.borrow_and_update() {
