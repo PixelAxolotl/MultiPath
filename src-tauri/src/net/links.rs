@@ -143,6 +143,7 @@ pub struct Link {
     path: RwLock<Path>,
     direct_epoch: AtomicU64,
     direct_health: Mutex<Health>,
+    direct_dirty: AtomicBool,
     vpn_note: Mutex<VpnNote>,
     pub stats: LinkStats,
     pub health: Mutex<Health>,
@@ -161,6 +162,7 @@ impl Link {
             }),
             direct_epoch: AtomicU64::new(0),
             direct_health: Mutex::new(Health::unknown()),
+            direct_dirty: AtomicBool::new(false),
             vpn_note: Mutex::new(VpnNote::default()),
             stats: LinkStats::default(),
             health: Mutex::new(Health::unknown()),
@@ -203,12 +205,14 @@ impl Link {
     fn note_direct_change(&self) {
         self.direct_epoch.fetch_add(1, Ordering::Release);
         *self.direct_health.lock().unwrap() = Health::unknown();
+        self.direct_dirty.store(false, Ordering::Release);
     }
 
     pub fn record_direct_success(&self) {
         let mut h = self.direct_health.lock().unwrap();
         h.state = HealthState::Up;
         h.consecutive_failures = 0;
+        self.direct_dirty.store(true, Ordering::Release);
     }
 
     pub fn record_direct_failure(&self) {
@@ -217,6 +221,16 @@ impl Link {
         if h.consecutive_failures >= 2 {
             h.state = HealthState::Down;
         }
+        self.direct_dirty.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn direct_health_dirty(&self) -> bool {
+        self.direct_dirty.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn clear_direct_health(&self) {
+        self.direct_dirty.store(false, Ordering::Release);
+        *self.direct_health.lock().unwrap() = Health::unknown();
     }
 
     /// Starts metering a new flow on this link, for as long as the meter lives.

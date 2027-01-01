@@ -247,6 +247,14 @@ async fn run_with<F, Fut, D, FutD>(
         let direct_needed = links.dns_needs_tunnel() && links.bypass_listed();
         for t in tracked.values_mut() {
             if !direct_needed || t.link.egress() == Egress::Direct {
+                if !t.direct_inflight.is_empty() {
+                    for (_, handle) in t.direct_inflight.drain() {
+                        handle.abort();
+                    }
+                }
+                if t.link.direct_health_dirty() {
+                    t.link.clear_direct_health();
+                }
                 t.direct_next_due = now;
                 continue;
             }
@@ -879,6 +887,72 @@ mod tests {
         assert_eq!(direct_calls_when(empty, false, true).await, 0);
         let listed = Arc::new(Links::from_list(vec![test_link("C")]));
         assert!(direct_calls_when(listed, true, true).await > 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn old_direct_health_is_forgotten_when_checks_stop() {
+        let a = test_link("A");
+        let links = Arc::new(Links::from_list(vec![a.clone()]));
+        let _router = vpn_with_bypass(&links, &["Discord.exe"]);
+        a.set_egress(tunnel_egress());
+        let normal = Fake::default();
+        normal.always("A", Duration::ZERO, Some(20));
+        let direct = Fake::default();
+        direct.always("A", Duration::ZERO, None);
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(run_with(
+            links.clone(),
+            rx,
+            normal.runnable(),
+            direct.runnable(),
+        ));
+        settle().await;
+        assert!(!a.direct_usable(), "direct health should be down first");
+
+        direct.always("A", Duration::from_secs(30), Some(20));
+        links.set_egress_policy(EgressPolicy::default());
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        links.set_egress_policy(EgressPolicy {
+            default: Egress::Blocked,
+            dns_needs_tunnel: true,
+        });
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            a.direct_usable(),
+            "old direct Down reappeared after checks resumed"
+        );
+        stop(tx, handle).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_direct_check_in_flight_is_aborted_when_checks_stop() {
+        let a = test_link("A");
+        let links = Arc::new(Links::from_list(vec![a.clone()]));
+        let _router = vpn_with_bypass(&links, &["Discord.exe"]);
+        a.set_egress(tunnel_egress());
+        let normal = Fake::default();
+        normal.always("A", Duration::ZERO, Some(20));
+        let direct = Fake::default();
+        direct.always("A", Duration::from_secs(30), None);
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(run_with(
+            links.clone(),
+            rx,
+            normal.runnable(),
+            direct.runnable(),
+        ));
+        settle().await;
+        assert_eq!(direct.calls_for("A").len(), 1);
+        links.set_egress_policy(EgressPolicy::default());
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        settle().await;
+        assert_eq!(
+            direct.calls_for("A").len(),
+            1,
+            "the old direct probe finished or retried after checks stopped"
+        );
+        stop(tx, handle).await;
     }
 
     #[tokio::test(start_paused = true)]

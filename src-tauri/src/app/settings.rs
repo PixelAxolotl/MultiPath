@@ -61,10 +61,13 @@ pub struct Settings {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub vpn_mode: VpnMode,
     /// Ordered VPN config names; unlisted configs come after these.
+    #[serde(default, deserialize_with = "deserialize_string_list")]
     pub vpn_configs: Vec<String>,
     /// Ordered network link ids; unlisted networks come after these.
+    #[serde(default, deserialize_with = "deserialize_string_list")]
     pub vpn_networks: Vec<String>,
     /// Networks taken out of the priority list; left out while they aren't present.
+    #[serde(default, deserialize_with = "deserialize_string_list")]
     pub vpn_hidden_networks: Vec<String>,
     /// Program file names whose IPv4 flows skip the VPN.
     #[serde(default, deserialize_with = "deserialize_bypass")]
@@ -137,19 +140,27 @@ fn normalize_bypass_list(raw: impl IntoIterator<Item = String>) -> Vec<String> {
     names
 }
 
-fn deserialize_bypass<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+fn deserialize_string_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let value = serde_json::Value::deserialize(deserializer)?;
-    let raw = match value {
+    Ok(match value {
         serde_json::Value::Array(items) => items
             .into_iter()
             .filter_map(|item| item.as_str().map(str::to_owned))
             .collect(),
         _ => Vec::new(),
-    };
-    Ok(normalize_bypass_list(raw))
+    })
+}
+
+fn deserialize_bypass<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(normalize_bypass_list(deserialize_string_list(
+        deserializer,
+    )?))
 }
 
 impl Settings {
@@ -489,6 +500,32 @@ mod tests {
         assert_eq!(settings.vpn_bypass, ["ALARM.EXE", "discord.exe"]);
         assert!(settings.add_vpn_bypass("svchost.exe").is_err());
         assert_eq!(settings.vpn_bypass, ["ALARM.EXE", "discord.exe"]);
+    }
+
+    #[test]
+    fn hand_edited_vpn_lists_load_leniently() {
+        let settings: Settings = serde_json::from_str(
+            r#"{"on":true,"vpnConfigs":"home","vpnNetworks":["wifi",4,null,"eth"],"vpnHiddenNetworks":["x",false],"vpnBypass":["Discord.exe"]}"#,
+        )
+        .unwrap();
+        assert!(settings.vpn_configs.is_empty());
+        assert_eq!(settings.vpn_networks, ["wifi", "eth"]);
+        assert_eq!(settings.vpn_hidden_networks, ["x"]);
+        assert_eq!(settings.vpn_bypass, ["Discord.exe"]);
+        assert!(settings.on);
+    }
+
+    #[test]
+    fn wrong_vpn_list_types_become_empty_lists() {
+        let settings: Settings = serde_json::from_str(
+            r#"{"on":true,"vpnConfigs":"home","vpnNetworks":5,"vpnHiddenNetworks":{},"vpnBypass":"x"}"#,
+        )
+        .unwrap();
+        assert!(settings.vpn_configs.is_empty());
+        assert!(settings.vpn_networks.is_empty());
+        assert!(settings.vpn_hidden_networks.is_empty());
+        assert!(settings.vpn_bypass.is_empty());
+        assert!(settings.on);
     }
 
     #[test]
