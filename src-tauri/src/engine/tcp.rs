@@ -1,11 +1,13 @@
 //! Relays one captured TCP connection through the network the balancer picks.
 
 use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use ipstack::IpStackTcpStream;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
@@ -26,8 +28,61 @@ const COPY_BUFFER_MAX: usize = 64 * 1024;
 /// How long the close may wait for the app to take what was already sent.
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
+/// The app's end of a connection. Dropping the stack's stream blocks its
+/// thread until the stream's own task has run. With more connections closing
+/// at once than the runtime has threads, nothing is left to run those tasks
+/// and the whole app freezes, so the drop happens off the async threads.
+pub struct AppStream(Option<IpStackTcpStream>);
+
+impl AppStream {
+    pub fn new(stream: IpStackTcpStream) -> AppStream {
+        AppStream(Some(stream))
+    }
+
+    fn stream(self: Pin<&mut Self>) -> Pin<&mut IpStackTcpStream> {
+        Pin::new(self.get_mut().0.as_mut().expect("only taken on drop"))
+    }
+}
+
+impl Drop for AppStream {
+    fn drop(&mut self) {
+        let stream = self.0.take();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn_blocking(move || drop(stream));
+        }
+    }
+}
+
+impl AsyncRead for AppStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.stream().poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for AppStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.stream().poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.stream().poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.stream().poll_shutdown(cx)
+    }
+}
+
 pub async fn handle(
-    mut inbound: IpStackTcpStream,
+    mut inbound: AppStream,
     router: Arc<Router>,
     flow: Arc<Flow>,
     owners: Arc<Owners>,
@@ -119,7 +174,7 @@ where
 
 /// Reads what the client sends first, until the site name is known or it's
 /// clear there isn't one. `None` if the client went away.
-async fn read_first(inbound: &mut IpStackTcpStream, flow: &Flow) -> Option<Vec<u8>> {
+async fn read_first(inbound: &mut AppStream, flow: &Flow) -> Option<Vec<u8>> {
     let deadline = Instant::now() + SNIFF_WAIT;
     let mut first = Vec::new();
     let mut buf = vec![0u8; 4096];
@@ -174,11 +229,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
-    use std::task::{Context, Poll};
-    use tokio::io::ReadBuf;
 
     /// Fills every buffer it's given, a fixed number of times, and remembers
     /// how big each one was.

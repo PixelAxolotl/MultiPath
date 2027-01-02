@@ -141,6 +141,8 @@ scripts/release.sh --macos-from <dir>   # sign the macOS workflow's artifact her
 - Dropping an `ipstack` TCP stream sends the app nothing, so it waits for data that never comes. `poll_shutdown`
   sends a FIN once inflight data is 0; that's how a lost link's flows are closed (`Flow::lose` → `engine::tcp`).
   There is no reset API.
+- Dropping an `ipstack` TCP stream also blocks its thread until the stream's own task has run. Thousands dropped at once
+  on the async threads froze the whole runtime, so relays hold an `engine::tcp::AppStream`, which drops it elsewhere.
 - `ipstack` completes the TCP handshake before we dial out, so an app never sees a dead IPv6 path and never falls back
   to IPv4. `engine::gate` resets IPv6 SYNs when no link carries IPv6. A link carries IPv6 only after an IPv6 probe
   through it succeeds: phone tethers keep stale (deprecated) IPv6 addresses after their IPv6 is gone.

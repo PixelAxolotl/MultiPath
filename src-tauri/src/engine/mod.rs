@@ -163,16 +163,8 @@ impl Engine {
         // Routes first, so traffic goes straight back to the real networks.
         #[cfg(not(target_os = "macos"))]
         drop(self.routes);
-        #[cfg(windows)]
-        {
-            drop(self.ipv6_address);
-            drop(self.adapter_dns);
-            drop(self.metric);
-        }
         #[cfg(target_os = "macos")]
         self.tunnel.close().await;
-        #[cfg(windows)]
-        drop(self.prefer_ipv4);
         #[cfg(target_os = "linux")]
         drop(self.loose_rp_filter);
         let _ = self.stop.send(true);
@@ -184,8 +176,16 @@ impl Engine {
         if let Some(vpn) = self.vpn {
             vpn.stop().await;
         }
+        // Last, as Windows can take seconds over these, and the VPN blocks DNS
+        // on the real networks until it has stopped.
         #[cfg(windows)]
-        drop(self.adapter);
+        {
+            drop(self.ipv6_address);
+            drop(self.adapter_dns);
+            drop(self.metric);
+            drop(self.prefer_ipv4);
+            drop(self.adapter);
+        }
         log::info!("engine stopped");
     }
 }
@@ -497,6 +497,7 @@ fn dispatch(stream: IpStackStream, router: &Arc<Router>, flows: &Arc<Flows>, own
     match stream {
         IpStackStream::Tcp(tcp) => {
             let flow = flows.open(Proto::Tcp, tcp.local_addr(), tcp.peer_addr());
+            let tcp = tcp::AppStream::new(tcp);
             spawn_flow(
                 flows,
                 flow.clone(),
@@ -861,5 +862,92 @@ mod tests {
             is_lost(&direct).await,
             "a switched off link kept a direct flow"
         );
+    }
+
+    /// Hands the stack one SYN per app port, then stays silent.
+    struct Syns {
+        ports: std::ops::Range<u16>,
+    }
+
+    impl tokio::io::AsyncRead for Syns {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            let Some(port) = self.ports.next() else {
+                return std::task::Poll::Pending;
+            };
+            let builder = etherparse::PacketBuilder::ipv4([10, 77, 0, 1], [1, 1, 1, 1], 64)
+                .tcp(port, 443, 1000, 64240)
+                .syn();
+            let mut packet = Vec::new();
+            builder.write(&mut packet, &[]).unwrap();
+            buf.put_slice(&packet);
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl tokio::io::AsyncWrite for Syns {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// More connections than the runtime has threads (512) used to freeze it.
+    #[test]
+    fn stopping_with_many_open_connections_does_not_freeze() {
+        const CONNECTIONS: u16 = 2000;
+        let (done, finished) = std::sync::mpsc::channel();
+        // On its own thread, as a frozen runtime can't time itself out.
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async {
+                let flows = Arc::new(Flows::default());
+                let mut stack = IpStack::new(
+                    stack_config(),
+                    Syns {
+                        ports: 10_000..10_000 + CONNECTIONS,
+                    },
+                );
+                for _ in 0..CONNECTIONS {
+                    let Ok(IpStackStream::Tcp(tcp)) = stack.accept().await else {
+                        panic!("expected a TCP connection");
+                    };
+                    let flow = flows.open(Proto::Tcp, tcp.local_addr(), tcp.peer_addr());
+                    let tcp = tcp::AppStream::new(tcp);
+                    spawn_flow(&flows, flow, async move {
+                        let _open = tcp;
+                        std::future::pending().await
+                    });
+                }
+                flows.abort_all();
+                while flows.len() > 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            });
+            // Waits for the streams still being dropped.
+            drop(runtime);
+            done.send(()).unwrap();
+        });
+        finished
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the runtime froze");
     }
 }
