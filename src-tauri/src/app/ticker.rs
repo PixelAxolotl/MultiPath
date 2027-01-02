@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Manager};
+use tokio::time::{Interval, MissedTickBehavior};
 
 use super::state::AppState;
 use super::{popup, status, tray};
@@ -14,6 +15,15 @@ use crate::sys;
 /// Adapters are re-read this often; reading them takes a few milliseconds.
 const REFRESH_EVERY: u64 = 3;
 const SAVE_USAGE_EVERY: u64 = 30;
+
+/// Ticks once a second. Ticks missed while the computer slept are dropped:
+/// by default every one is replayed at once on waking, which races the popup
+/// through the whole sleep and decays the networks' measured speeds to nothing.
+pub fn every_second() -> Interval {
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    interval
+}
 
 /// Sends the current status to the popup, if it's open, and to the tray.
 pub fn publish(app: &AppHandle) {
@@ -78,7 +88,7 @@ pub fn spawn(app: AppHandle) {
     tauri::async_runtime::spawn(health::run(state.links.clone(), state.health_stop()));
 
     tauri::async_runtime::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        let mut interval = every_second();
         let mut ticks = Ticks::new(&app.state::<AppState>());
         loop {
             interval.tick().await;
@@ -86,4 +96,22 @@ pub fn spawn(app: AppHandle) {
             publish(&app);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sleep_is_not_replayed() {
+        let mut interval = every_second();
+        interval.tick().await;
+        tokio::time::advance(Duration::from_secs(8 * 3600)).await;
+        let woke = tokio::time::Instant::now();
+        interval.tick().await;
+        assert!(woke.elapsed() < Duration::from_millis(10));
+        // The next one is a full second later, not at once.
+        interval.tick().await;
+        assert!(woke.elapsed() >= Duration::from_secs(1));
+    }
 }

@@ -52,5 +52,5 @@ libc = "0.2"
 # What the updater plugin verifies downloads with, to check release assets the same way.
 base64 = "0.22"
 minisign-verify = "0.3"
-# Paused time for the VPN manager tests.
+# A paused clock, for the VPN manager tests and for what happens after a sleep.
 tokio = { version = "1", features = ["test-util"] }

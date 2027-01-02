@@ -123,9 +123,29 @@ impl Meter {
     }
 }
 
+/// How fast shown speeds follow real ones. One-second samples of a steady
+/// download still swing widely; this settles in a few seconds.
+const SMOOTHING: Duration = Duration::from_secs(2);
+/// Below this, in bytes/s, a speed that is fading out counts as stopped.
+const STOPPED_RATE: f64 = 1000.0;
+
+/// Moves a shown speed toward the latest sample, by as much as the time since
+/// the last one is worth: a long gap, such as a sleep, leaves nothing of the
+/// old speed.
+pub fn smooth(shown: u64, sample: u64, elapsed: Duration) -> u64 {
+    let keep = (-elapsed.as_secs_f64() / SMOOTHING.as_secs_f64()).exp();
+    let next = sample as f64 + (shown as f64 - sample as f64) * keep;
+    if sample == 0 && next < STOPPED_RATE {
+        return 0;
+    }
+    next.round() as u64
+}
+
 pub struct Rates {
     pub last_rx: u64,
     pub last_tx: u64,
+    last_at: Option<Instant>,
+    /// Smoothed speeds in bytes/s, for showing.
     pub rx_rate: u64,
     pub tx_rate: u64,
     pub history: VecDeque<(u64, u64)>,
@@ -169,6 +189,7 @@ impl Link {
             rates: Mutex::new(Rates {
                 last_rx: 0,
                 last_tx: 0,
+                last_at: None,
                 rx_rate: 0,
                 tx_rate: 0,
                 history: VecDeque::from(vec![(0, 0); HISTORY_LEN]),
@@ -670,11 +691,22 @@ impl Links {
             let rx = link.stats.rx.load(Ordering::Relaxed);
             let tx = link.stats.tx.load(Ordering::Relaxed);
             let mut r = link.rates.lock().unwrap();
-            r.rx_rate = rx.saturating_sub(r.last_rx);
-            r.tx_rate = tx.saturating_sub(r.last_tx);
+            // A tick can come late, so the real time since the last one counts.
+            let elapsed = r
+                .last_at
+                .map(|at| now.saturating_duration_since(at))
+                .filter(|e| !e.is_zero())
+                .unwrap_or(Duration::from_secs(1));
+            let per_second = |bytes: u64| (bytes as f64 / elapsed.as_secs_f64()) as u64;
+            let sample = (
+                per_second(rx.saturating_sub(r.last_rx)),
+                per_second(tx.saturating_sub(r.last_tx)),
+            );
             r.last_rx = rx;
             r.last_tx = tx;
-            let sample = (r.rx_rate, r.tx_rate);
+            r.last_at = Some(now);
+            r.rx_rate = smooth(r.rx_rate, sample.0, elapsed);
+            r.tx_rate = smooth(r.tx_rate, sample.1, elapsed);
             r.history.push_back(sample);
             while r.history.len() > HISTORY_LEN {
                 r.history.pop_front();
@@ -685,7 +717,7 @@ impl Links {
             let decayed = peak - peak / 36;
             link.stats
                 .peak_rx
-                .store(decayed.max(r.rx_rate), Ordering::Relaxed);
+                .store(decayed.max(sample.0), Ordering::Relaxed);
         }
     }
 
@@ -734,6 +766,52 @@ mod tests {
             .store(link.count_busy(later), Ordering::Relaxed);
         assert_eq!(link.busy(), 0);
         assert_eq!(link.meters.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn shown_speed_is_steady_while_the_peak_stays_real() {
+        let links = Links::from_list(vec![Arc::new(Link::new("wifi".into(), test_info()))]);
+        let link = links.all()[0].clone();
+        let mut now = Instant::now();
+        let mut shown = Vec::new();
+        // A download that arrives in bursts: 10 MB, nothing, 10 MB, nothing.
+        for i in 0..20 {
+            if i % 2 == 0 {
+                link.stats.rx.fetch_add(10_000_000, Ordering::Relaxed);
+            }
+            links.tick(now);
+            shown.push(link.rates.lock().unwrap().rx_rate);
+            now += Duration::from_secs(1);
+        }
+        let settled = &shown[10..];
+        assert!(settled.iter().all(|r| (3_000_000..7_000_000).contains(r)));
+        // The balancer still sees what the network really reached.
+        assert!(link.stats.peak_rx.load(Ordering::Relaxed) > 9_000_000);
+    }
+
+    #[test]
+    fn a_late_tick_is_not_a_speed_spike() {
+        let links = Links::from_list(vec![Arc::new(Link::new("wifi".into(), test_info()))]);
+        let link = links.all()[0].clone();
+        let start = Instant::now();
+        links.tick(start);
+        link.stats.rx.fetch_add(5_000_000, Ordering::Relaxed);
+        links.tick(start + Duration::from_secs(5));
+        assert_eq!(link.stats.peak_rx.load(Ordering::Relaxed), 1_000_000);
+    }
+
+    #[test]
+    fn a_stopped_speed_reaches_zero() {
+        let second = Duration::from_secs(1);
+        let mut shown = 10_000_000;
+        for _ in 0..25 {
+            shown = smooth(shown, 0, second);
+        }
+        assert_eq!(shown, 0);
+        // Nothing is left of the speed from before a sleep.
+        assert_eq!(smooth(10_000_000, 0, Duration::from_secs(8 * 3600)), 0);
+        // A slow but steady trickle still shows.
+        assert!(smooth(0, 500, second) > 0);
     }
 
     fn test_info() -> LinkInfo {

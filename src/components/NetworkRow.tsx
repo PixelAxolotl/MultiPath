@@ -1,7 +1,8 @@
 import type { ReactNode } from "react";
 import type { LinkStatus } from "../api/types";
-import { formatRate, networkMeta } from "../lib/format";
+import { networkMeta } from "../lib/format";
 import { NetIcon } from "./NetIcon";
+import { Rate } from "./Rate";
 import { Toggle } from "./Toggle";
 
 interface Props {
@@ -18,7 +19,7 @@ export function NetworkRow({ link, color, live, shield, onEnabled }: Props) {
   const active = live && link.present && link.enabled;
   const blocked = active && (link.vpn.state === "blocked" || link.vpn.state === "failed");
   const showTraffic = active && !blocked;
-  let value: string;
+  let value: ReactNode;
   let detail: string;
   if (!link.present) {
     value = "—";
@@ -27,7 +28,7 @@ export function NetworkRow({ link, color, live, shield, onEnabled }: Props) {
     value = "—";
     detail = link.vpn.state === "failed" ? "VPN not working" : "Blocked";
   } else if (showTraffic) {
-    value = formatRate(link.rxRate);
+    value = <Rate value={link.rxRate} />;
     detail = `${link.share}% · ${link.connections} conn`;
   } else if (live) {
     value = "—";

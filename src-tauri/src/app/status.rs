@@ -7,9 +7,9 @@ use std::time::Instant;
 use serde::Serialize;
 
 use super::settings::VpnMode;
-use super::state::AppState;
+use super::state::{AppState, FlowCount};
 use crate::engine::{TUN_V4, TUN_V6};
-use crate::net::links::{Egress, HealthState};
+use crate::net::links::{smooth, Egress, HealthState};
 use crate::net::router::{Proto, Via};
 use crate::sys;
 
@@ -126,7 +126,7 @@ pub struct Connection {
     pub skips_vpn: bool,
 }
 
-/// Below this much download, in bytes/s, the ring shows connections instead.
+/// Below this much download, in bytes/s, the ring turns to showing connections.
 const IDLE_RATE: u64 = 4 * 1024;
 /// Why a tunnel is up but its probes fail.
 const NO_ANSWER: &str = "The VPN server isn't answering";
@@ -162,6 +162,30 @@ pub fn vpn_status(
         Egress::Blocked => status("blocked", None, None),
         Egress::Direct => status("direct", None, None),
     }
+}
+
+/// What each network's share is measured by: where the downloads go, matching
+/// the rates beside the ring; with next to nothing flowing, where the
+/// connections are. In between the two are mixed, so the ring doesn't flip
+/// back and forth while the traffic hovers around the limit.
+fn share_basis(rates: &[u64], connections: &[u64]) -> Vec<u64> {
+    /// Fine enough that turning fractions into whole numbers doesn't show.
+    const SCALE: f64 = 1_000_000.0;
+    let total_rate: u64 = rates.iter().sum();
+    let total_connections: u64 = connections.iter().sum();
+    if total_rate >= IDLE_RATE || total_connections == 0 {
+        return rates.to_vec();
+    }
+    let by_rate = total_rate as f64 / IDLE_RATE as f64;
+    rates
+        .iter()
+        .zip(connections)
+        .map(|(&rate, &connections)| {
+            let rate_share = rate as f64 / total_rate.max(1) as f64;
+            let connection_share = connections as f64 / total_connections as f64;
+            ((rate_share * by_rate + connection_share * (1.0 - by_rate)) * SCALE) as u64
+        })
+        .collect()
 }
 
 /// Each value's share of the total as whole percents that add up to 100
@@ -269,13 +293,10 @@ pub fn build(state: &AppState) -> Status {
         })
         .collect();
 
-    // The ring shows where the downloads go, matching the rates beside it;
-    // with next to nothing flowing, where the connections are.
-    let mut basis: Vec<u64> = links.iter().map(|l| l.rx_rate).collect();
-    if basis.iter().sum::<u64>() < IDLE_RATE {
-        basis = links.iter().map(|l| l.connections as u64).collect();
-    }
-    for (link, share) in links.iter_mut().zip(percents(&basis)) {
+    let rates: Vec<u64> = links.iter().map(|l| l.rx_rate).collect();
+    let connections: Vec<u64> = links.iter().map(|l| l.connections as u64).collect();
+    let shares = percents(&share_basis(&rates, &connections));
+    for (link, share) in links.iter_mut().zip(shares) {
         link.share = share;
     }
     // The default network first, then connected ones, as in the design.
@@ -368,20 +389,40 @@ pub fn connections(state: &AppState) -> Vec<Connection> {
     let mut counts = state.flow_counts.lock().unwrap();
     let elapsed = counts
         .at
-        .map(|at| now.duration_since(at).as_secs_f64())
-        .filter(|&s| s > 0.0);
+        .map(|at| now.duration_since(at))
+        .filter(|e| !e.is_zero());
     let mut seen = HashMap::with_capacity(flows.len());
     let mut list: Vec<Connection> = flows
         .iter()
         .map(|flow| {
             let rx = flow.rx.load(Ordering::Relaxed);
             let tx = flow.tx.load(Ordering::Relaxed);
-            seen.insert(flow.id, (rx, tx));
-            let rate = |now: u64, before: u64| match elapsed {
-                Some(secs) => (now.saturating_sub(before) as f64 / secs) as u64,
-                None => 0,
+            let before = counts.flows.get(&flow.id).copied().unwrap_or(FlowCount {
+                rx,
+                tx,
+                rx_rate: 0,
+                tx_rate: 0,
+            });
+            // Smoothed like the networks' speeds, which also keeps the list,
+            // sorted by speed, from reshuffling every second.
+            let rate = |now: u64, before: u64, shown: u64| match elapsed {
+                Some(elapsed) => {
+                    let sample = now.saturating_sub(before) as f64 / elapsed.as_secs_f64();
+                    smooth(shown, sample as u64, elapsed)
+                }
+                None => shown,
             };
-            let (rx_before, tx_before) = counts.bytes.get(&flow.id).copied().unwrap_or((rx, tx));
+            let rx_rate = rate(rx, before.rx, before.rx_rate);
+            let tx_rate = rate(tx, before.tx, before.tx_rate);
+            seen.insert(
+                flow.id,
+                FlowCount {
+                    rx,
+                    tx,
+                    rx_rate,
+                    tx_rate,
+                },
+            );
             let tcp = flow.proto == Proto::Tcp;
             let app = owners.get(&(tcp, flow.src.port())).and_then(|&pid| {
                 names
@@ -400,15 +441,15 @@ pub fn connections(state: &AppState) -> Vec<Connection> {
                 link_id,
                 rx,
                 tx,
-                rx_rate: rate(rx, rx_before),
-                tx_rate: rate(tx, tx_before),
+                rx_rate,
+                tx_rate,
                 seconds: now.duration_since(flow.started).as_secs(),
                 skips_vpn: flow.via() == Via::Direct,
             }
         })
         .collect();
     counts.at = Some(now);
-    counts.bytes = seen;
+    counts.flows = seen;
     list.sort_by_key(|c| std::cmp::Reverse((c.rx_rate + c.tx_rate, c.rx + c.tx)));
     list
 }
@@ -652,6 +693,16 @@ mod tests {
             ),
             expect("none", None, None)
         );
+    }
+
+    #[test]
+    fn shares_turn_gradually_from_connections_to_downloads() {
+        let share = |rates: &[u64]| percents(&share_basis(rates, &[1, 3]))[0];
+        assert_eq!(share(&[0, 0]), 25);
+        assert_eq!(share(&[IDLE_RATE / 2, 0]), 63);
+        assert_eq!(share(&[IDLE_RATE - 1, 0]), 100);
+        assert_eq!(share(&[IDLE_RATE, 0]), 100);
+        assert_eq!(percents(&share_basis(&[10, 30], &[0, 0])), vec![25, 75]);
     }
 
     #[test]
